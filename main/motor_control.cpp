@@ -38,6 +38,17 @@ static int g_consecutive_stall[NUM_MOTORS] = {0};
 static int32_t g_last_steps_in[NUM_MOTORS] = {0};
 static int32_t g_last_steps_out[NUM_MOTORS] = {0};
 
+// Cross-coupled position sync (level-keeping): both motors are capped at the
+// configured speed and only ever slowed. Whichever motor is ahead is throttled
+// toward the lagging one; nothing is ever driven faster than the cap, so the
+// retract brownout limit is respected. Slew limiting keeps PWM changes gentle
+// so the near-instant actuators don't get harsh step commands.
+static constexpr int32_t kSyncGain          = 4;   // PWM reduction per tick of lead
+static constexpr int32_t kSyncDeadbandTicks = 4;   // ignore small mismatches
+static constexpr int32_t kSlewPerIter       = 12;  // max |PWM| change per iteration
+static int32_t g_applied_speed[NUM_MOTORS]  = {0}; // last commanded signed speed
+
+
 // Follow safety: only let follower motors move once the master has produced
 // at least one encoder edge in the current command.
 static bool g_master_moved_since_cmd = false;
@@ -230,6 +241,7 @@ void set_command(int cmd) {
             g_ctx.motors[j].resetSteps(true);
         }
         for (int j = 0; j < g_ctx.num_motors; ++j) {
+            g_applied_speed[j] = 0;
             if (j != g_ctx.master_motor_index) g_ctx.motors[j].pidReset();
         }
         g_master_last_si = g_ctx.motors[g_ctx.master_motor_index].getStepsIn();
@@ -348,24 +360,64 @@ void iterate() {
 
     // Compute master speed (handles target detection + STOP transitions).
     int32_t master_speed = get_master_motor_speed();
-    MotorDriver &master = g_ctx.motors[g_ctx.master_motor_index];
-    master.setSpeed(master_speed);
 
-    for (int m = 0; m < g_ctx.num_motors; ++m) {
-        if (m == g_ctx.master_motor_index) {
-            continue;
-        }
-        if (g_current_cmd == wallter::CMD_STOP) {
+    // STOP / target-reached: cut immediately, no slewing.
+    if (master_speed == 0) {
+        for (int m = 0; m < g_ctx.num_motors; ++m) {
             g_ctx.motors[m].setSpeed(0);
-            g_ctx.motors[m].pidReset();
-        } else if (g_current_cmd == wallter::CMD_HOME) {
-            // Direct-drive into the hard stop; position slaving is undesirable here.
-            g_ctx.motors[m].setSpeed(master_speed);
-        } else {
-            bool reverse = (master_speed < 0);
-            int32_t s = g_ctx.motors[m].computeFollow(reverse, g_accel_phase, master_speed, master);
-            g_ctx.motors[m].setSpeed(s);
+            g_applied_speed[m] = 0;
         }
+        return;
+    }
+
+    const int32_t dir = (master_speed < 0) ? -1 : 1;
+    const int32_t cap = (master_speed < 0) ? -master_speed : master_speed;
+    const bool reverse = (dir < 0);
+
+    // Homing drives straight into the hard stop; sync would stall it.
+    if (g_current_cmd == wallter::CMD_HOME) {
+        for (int m = 0; m < g_ctx.num_motors; ++m) {
+            g_ctx.motors[m].setSpeed(master_speed);
+            g_applied_speed[m] = master_speed;
+        }
+        return;
+    }
+
+    auto progress = [&](int m) -> int32_t {
+        return (int32_t)(reverse ? g_ctx.motors[m].getStepsIn()
+                                 : g_ctx.motors[m].getStepsOut());
+    };
+    auto reduce = [&](int32_t lead) -> int32_t {
+        if (lead <= kSyncDeadbandTicks) return 0;
+        int32_t r = kSyncGain * (lead - kSyncDeadbandTicks);
+        return (r > cap) ? cap : r;
+    };
+    auto apply = [&](int m, int32_t target_mag) {
+        int32_t target = dir * target_mag;
+        int32_t d = target - g_applied_speed[m];
+        if (d > kSlewPerIter) d = kSlewPerIter;
+        else if (d < -kSlewPerIter) d = -kSlewPerIter;
+        int32_t next = g_applied_speed[m] + d;
+        g_ctx.motors[m].setSpeed(next);
+        g_applied_speed[m] = next;
+    };
+
+    const int32_t master_prog = progress(g_ctx.master_motor_index);
+
+    // Master is slowed by the worst follower lag so it waits for a trailing motor.
+    int32_t worst_lag = 0;
+    for (int m = 0; m < g_ctx.num_motors; ++m) {
+        if (m == g_ctx.master_motor_index) continue;
+        int32_t lag = master_prog - progress(m);
+        if (lag > worst_lag) worst_lag = lag;
+    }
+    apply(g_ctx.master_motor_index, cap - reduce(worst_lag));
+
+    // Each follower is slowed by how far it leads the master.
+    for (int m = 0; m < g_ctx.num_motors; ++m) {
+        if (m == g_ctx.master_motor_index) continue;
+        int32_t lead = progress(m) - master_prog;
+        apply(m, cap - reduce(lead));
     }
 }
 
