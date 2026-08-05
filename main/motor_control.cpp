@@ -229,6 +229,9 @@ void set_command(int cmd) {
         for (int j = 0; j < g_ctx.num_motors; ++j) {
             g_ctx.motors[j].resetSteps(true);
         }
+        for (int j = 0; j < g_ctx.num_motors; ++j) {
+            if (j != g_ctx.master_motor_index) g_ctx.motors[j].pidReset();
+        }
         g_master_last_si = g_ctx.motors[g_ctx.master_motor_index].getStepsIn();
         g_master_last_so = g_ctx.motors[g_ctx.master_motor_index].getStepsOut();
         g_master_moved_since_cmd = false;
@@ -345,19 +348,23 @@ void iterate() {
 
     // Compute master speed (handles target detection + STOP transitions).
     int32_t master_speed = get_master_motor_speed();
-    g_ctx.motors[g_ctx.master_motor_index].setSpeed(master_speed);
+    MotorDriver &master = g_ctx.motors[g_ctx.master_motor_index];
+    master.setSpeed(master_speed);
 
     for (int m = 0; m < g_ctx.num_motors; ++m) {
         if (m == g_ctx.master_motor_index) {
             continue;
         }
-        // v2.0.7: direct-drive. All motors run at the master's commanded speed.
-        // No PID follow, no master-motion safety gate.
         if (g_current_cmd == wallter::CMD_STOP) {
             g_ctx.motors[m].setSpeed(0);
             g_ctx.motors[m].pidReset();
-        } else {
+        } else if (g_current_cmd == wallter::CMD_HOME) {
+            // Direct-drive into the hard stop; position slaving is undesirable here.
             g_ctx.motors[m].setSpeed(master_speed);
+        } else {
+            bool reverse = (master_speed < 0);
+            int32_t s = g_ctx.motors[m].computeFollow(reverse, g_accel_phase, master_speed, master);
+            g_ctx.motors[m].setSpeed(s);
         }
     }
 }

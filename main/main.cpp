@@ -330,11 +330,12 @@ static void setup() {
 
     // (button filters + initial button latching handled before animation)
 
-    // Configure follower PID motors
+    // Follower position-slaving: feedforward (master speed) + PID trim on the
+    // encoder position error. Symmetric limits let a fast follower be slowed
+    // all the way to a stop until the master catches up.
     for (int p = 1; p < NUM_MOTORS; p++) {
-        motors[p].pidBegin(8, 0.001, 0);
-        motors[p].pidConfigureLimits(MINSPEED, MAXSPEED);
-        motors[p].pidSetSampleTime(50);
+        motors[p].pidBegin(5.0, 0.0, 0.0);
+        motors[p].pidConfigureLimits(-MAXSPEED, MAXSPEED);
         motors[p].pidStart();
     }
 

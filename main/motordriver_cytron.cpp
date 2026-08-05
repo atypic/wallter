@@ -164,18 +164,22 @@ int32_t MotorDriver::computeFollow(bool reverse,
                                    bool accel_phase,
                                    int32_t master_speed,
                                    const MotorDriver& master) {
-    if (accel_phase) {
-        return master_speed * (reverse ? -1 : 1);
+    // Feedforward: run at the master's commanded magnitude, then trim via PID
+    // on the encoder position error so the follower tracks the master's travel.
+    int32_t ff_mag = (master_speed < 0) ? -master_speed : master_speed;
+    if (accel_phase || ff_mag == 0) {
+        return reverse ? -ff_mag : ff_mag;
     }
-    if (reverse) {
-        pid_input    = (double)this->getStepsIn();
-        pid_setpoint = (double)master.getStepsIn();
-    } else {
-        pid_input    = (double)this->getStepsOut();
-        pid_setpoint = (double)master.getStepsOut();
-    }
-    float error = (float)(pid_setpoint - pid_input);
+
+    uint32_t m_ticks = reverse ? master.getStepsIn() : master.getStepsOut();
+    uint32_t f_ticks = reverse ? this->getStepsIn()  : this->getStepsOut();
+    float error = (float)((int64_t)m_ticks - (int64_t)f_ticks); // >0 => follower lagging
+    pid_input = (double)f_ticks;
+    pid_setpoint = (double)m_ticks;
     pid_output = (double)pid.update(error);
 
-    return reverse ? (int32_t)pid_output * -1 : (int32_t)pid_output;
+    int32_t out_mag = ff_mag + (int32_t)pid_output;
+    if (out_mag < 0) out_mag = 0;
+    if (out_mag > 255) out_mag = 255;
+    return reverse ? -out_mag : out_mag;
 }
