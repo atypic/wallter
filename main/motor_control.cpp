@@ -379,6 +379,9 @@ void run_homing_blocking(uint32_t timeout_ms) {
 }
 
 void print_state(uint32_t print_rate_ms) {
+    if (g_current_cmd == wallter::CMD_STOP) {
+        return;
+    }
     if (!throttle(g_last_print_ms, print_rate_ms)) {
         return;
     }

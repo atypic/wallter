@@ -9,7 +9,9 @@ import com.wallter.app.ble.WallterBleClient
 import com.wallter.app.ble.WallterStatus
 import com.wallter.app.ble.WallterUuids
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -45,6 +47,8 @@ data class UiState(
     val deviceFirmwareVersion: String? = null,
     val deviceName: String? = null,
     val settingsSaveResult: String? = null,
+    val logText: String = "",
+    val isStreamingLog: Boolean = false,
 )
 
 data class FirmwareAsset(
@@ -83,6 +87,9 @@ class MainViewModel : ViewModel() {
     private val deviceFirmwareVersion = MutableStateFlow<String?>(null)
     private val deviceName = MutableStateFlow<String?>(null)
     private val settingsSaveResult = MutableStateFlow<String?>(null)
+    private val logText = MutableStateFlow("")
+    private val isStreamingLog = MutableStateFlow(false)
+    private var logJob: Job? = null
 
     val uiState: StateFlow<UiState> = combine(
         permissionsGranted,
@@ -113,6 +120,8 @@ class MainViewModel : ViewModel() {
         .combine(deviceFirmwareVersion) { s, v -> s.copy(deviceFirmwareVersion = v) }
         .combine(deviceName) { s, n -> s.copy(deviceName = n) }
         .combine(settingsSaveResult) { s, r -> s.copy(settingsSaveResult = r) }
+        .combine(logText) { s, t -> s.copy(logText = t) }
+        .combine(isStreamingLog) { s, streaming -> s.copy(isStreamingLog = streaming) }
         .stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.Eagerly, UiState())
 
     fun onPermissionsResult(grants: Map<String, Boolean>) {
@@ -441,6 +450,32 @@ class MainViewModel : ViewModel() {
                 onResult(null)
             }
         }
+    }
+
+    fun startLiveLog(intervalMs: Long = 2000L) {
+        val c = client
+        if (c == null) {
+            settingsSaveResult.value = "Error: not connected"
+            return
+        }
+        if (logJob?.isActive == true) return
+        isStreamingLog.value = true
+        logJob = viewModelScope.launch {
+            while (isActive) {
+                try {
+                    logText.value = c.downloadLog()
+                } catch (t: Throwable) {
+                    lastError.value = t.message ?: t.toString()
+                }
+                delay(intervalMs)
+            }
+        }
+    }
+
+    fun stopLiveLog() {
+        logJob?.cancel()
+        logJob = null
+        isStreamingLog.value = false
     }
 
     fun startOta(context: Context) {

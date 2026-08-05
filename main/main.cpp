@@ -254,7 +254,7 @@ extern "C" void app_main(void) {
         }
 
         // Periodic logging and stall checks
-        wallter::control::print_state(500);
+        wallter::control::print_state(1000);
         if (cur_cmd == wallter::CMD_HOME) {
             // Don't let target view override the homing view.
             display.update_homing_view();

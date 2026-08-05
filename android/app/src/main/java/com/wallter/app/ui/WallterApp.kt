@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -89,6 +90,7 @@ fun WallterApp(viewModel: MainViewModel) {
 
     val ui by viewModel.uiState.collectAsState()
     var mode by remember { mutableStateOf(Mode.Control) }
+    var showLogs by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     // Show snackbar when settings save result changes.
@@ -121,6 +123,18 @@ fun WallterApp(viewModel: MainViewModel) {
     }
 
     // Local file picking is intentionally removed in favor of listing public GitHub releases.
+
+    if (showLogs) {
+        LogScreen(
+            logText = ui.logText,
+            isStreaming = ui.isStreamingLog,
+            onBack = {
+                viewModel.stopLiveLog()
+                showLogs = false
+            },
+        )
+        return
+    }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -198,15 +212,24 @@ fun WallterApp(viewModel: MainViewModel) {
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    OutlinedButton(onClick = {
-                        viewModel.downloadLog { text ->
-                            if (text != null) {
-                                pendingLogText = text
-                                saveLogLauncher.launch("wallter-log.txt")
-                            }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            viewModel.startLiveLog()
+                            showLogs = true
+                        }) {
+                            Text("Live logs")
                         }
-                    }) {
-                        Text("Download log")
+
+                        OutlinedButton(onClick = {
+                            viewModel.downloadLog { text ->
+                                if (text != null) {
+                                    pendingLogText = text
+                                    saveLogLauncher.launch("wallter-log.txt")
+                                }
+                            }
+                        }) {
+                            Text("Download log")
+                        }
                     }
                 }
             }
@@ -222,6 +245,48 @@ fun WallterApp(viewModel: MainViewModel) {
                 Text(ui.lastError!!, color = MaterialTheme.colorScheme.error)
             }
         }
+        }
+    }
+}
+
+@Composable
+private fun LogScreen(
+    logText: String,
+    isStreaming: Boolean,
+    onBack: () -> Unit,
+) {
+    val scrollState = rememberScrollState()
+    LaunchedEffect(logText) {
+        scrollState.animateScrollTo(scrollState.maxValue)
+    }
+    Scaffold { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(onClick = onBack) { Text("Back") }
+                Text(
+                    if (isStreaming) "Live logs (streaming)" else "Live logs",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
+
+            Text(
+                text = if (logText.isEmpty()) "Waiting for log data…" else logText,
+                style = MaterialTheme.typography.bodySmall,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(scrollState),
+            )
         }
     }
 }
