@@ -67,6 +67,12 @@ static constexpr uint32_t kHomeMinRuntimeMs   = 500;     // ignore the first 0.5
 static constexpr uint32_t kHomeStableMs       = 5000;    // 5 s of "no movement"
 static constexpr float    kHomeAngleStableDeg = 0.5f;    // tolerance window (°)
 
+// Approach taper: within kApproachWindowDeg of the target, scale speed linearly
+// from the configured max down to kCreepSpeed so the platform creeps onto the
+// target angle and lands dead-on instead of overshooting.
+static constexpr float    kApproachWindowDeg = 3.0f;
+static constexpr uint32_t kCreepSpeed        = 150;
+
 static inline uint64_t now_ms() {
     return (uint64_t)(esp_timer_get_time() / 1000ULL);
 }
@@ -320,6 +326,19 @@ static int32_t get_master_motor_speed() {
         if (current_deg >= target_deg) {
             ESP_LOGI(TAG, "Target reached angle=%.1f target=%.1f", (double)current_deg, (double)target_deg);
             target_reached = true;
+        }
+    }
+
+    // Creep onto the target: taper speed within the approach window so we land
+    // accurately. Homing has no angle target, so it is excluded.
+    if (!target_reached &&
+        (g_current_cmd == wallter::CMD_EXTEND || g_current_cmd == wallter::CMD_RETRACT)) {
+        float dist = target_deg - current_deg;
+        if (dist < 0.0f) dist = -dist;
+        if (dist < kApproachWindowDeg) {
+            float frac = dist / kApproachWindowDeg; // 0 at target, 1 at window edge
+            uint32_t creep = (kCreepSpeed < return_speed) ? kCreepSpeed : return_speed;
+            return_speed = creep + (uint32_t)((float)(return_speed - creep) * frac);
         }
     }
 

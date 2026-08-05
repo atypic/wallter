@@ -17,8 +17,8 @@ android {
         applicationId = "com.wallter.app"
         minSdk = 31
         targetSdk = 36
-        versionCode = 9
-        versionName = "2.5.0"
+        versionCode = 10
+        versionName = "2.6.0"
 
         buildConfigField("String", "GITHUB_OWNER", "\"atypic\"")
         buildConfigField("String", "GITHUB_REPO", "\"wallter\"")
