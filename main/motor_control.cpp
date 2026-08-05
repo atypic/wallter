@@ -70,7 +70,7 @@ static constexpr float    kHomeAngleStableDeg = 0.5f;    // tolerance window (°
 // Approach taper: within kApproachWindowDeg of the target, scale speed linearly
 // from the configured max down to kCreepSpeed so the platform creeps onto the
 // target angle and lands dead-on instead of overshooting.
-static constexpr float    kApproachWindowDeg = 3.0f;
+static constexpr float    kApproachWindowDeg = 1.0f;
 static constexpr uint32_t kCreepSpeed        = 150;
 
 static inline uint64_t now_ms() {
