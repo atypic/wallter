@@ -41,7 +41,7 @@ data class UiState(
     val otaProgress: Float = 0f,
     val otaStatusText: String = "Idle",
     val currentAngleDeg: Float? = null,
-    val testAngleDeg: Float = 10f,
+    val targetAngleDeg: Float? = null,
     val lastError: String? = null,
     val deviceSettings: WallterBleClient.DeviceSettings? = null,
     val deviceFirmwareVersion: String? = null,
@@ -71,7 +71,7 @@ class MainViewModel : ViewModel() {
     private val otaProgress = MutableStateFlow(0f)
     private val otaStatusText = MutableStateFlow("Idle")
     private val currentAngleDeg = MutableStateFlow<Float?>(null)
-    private val testAngleDeg = MutableStateFlow(10f)
+    private val targetAngleDeg = MutableStateFlow<Float?>(null)
     private var lastAngleUpdateMs: Long = 0L
     private val lastError = MutableStateFlow<String?>(null)
 
@@ -109,7 +109,7 @@ class MainViewModel : ViewModel() {
         .combine(otaProgress) { s, prog -> s.copy(otaProgress = prog) }
         .combine(otaStatusText) { s, text -> s.copy(otaStatusText = text) }
         .combine(currentAngleDeg) { s, a -> s.copy(currentAngleDeg = a) }
-        .combine(testAngleDeg) { s, a -> s.copy(testAngleDeg = a) }
+        .combine(targetAngleDeg) { s, a -> s.copy(targetAngleDeg = a) }
         .combine(lastError) { s, err -> s.copy(lastError = err) }
         .combine(firmwareUri) { s, uri -> s.copy(firmwareUri = uri) }
         .combine(firmwareName) { s, name -> s.copy(firmwareName = name) }
@@ -184,20 +184,12 @@ class MainViewModel : ViewModel() {
             try {
                 lastError.value = null
 
-                // Not connected: keep the existing “test mode” local update.
                 if (!isConnected.value) {
-                    val next = (testAngleDeg.value + 5f).coerceAtMost(90f)
-                    testAngleDeg.value = next
+                    lastError.value = "Not connected"
                     return@launch
                 }
 
-                val before = currentAngleDeg.value
-                val reqId = ++moveRequestId
-                c.sendButtons(WallterUuids.BTN_EXTEND)
-                val accepted = waitForAngleChange(reqId, before)
-                if (!accepted) {
-                    lastError.value = "Move not accepted"
-                }
+                sendMove(c, WallterUuids.BTN_EXTEND)
             } catch (t: Throwable) {
                 lastError.value = t.message ?: t.toString()
             }
@@ -210,45 +202,52 @@ class MainViewModel : ViewModel() {
             try {
                 lastError.value = null
 
-                // Not connected: keep the existing “test mode” local update.
                 if (!isConnected.value) {
-                    val next = (testAngleDeg.value - 5f).coerceAtLeast(0f)
-                    testAngleDeg.value = next
+                    lastError.value = "Not connected"
                     return@launch
                 }
 
-                val before = currentAngleDeg.value
-                val reqId = ++moveRequestId
-                c.sendButtons(WallterUuids.BTN_RETRACT)
-                val accepted = waitForAngleChange(reqId, before)
-                if (!accepted) {
-                    lastError.value = "Move not accepted"
-                }
+                sendMove(c, WallterUuids.BTN_RETRACT)
             } catch (t: Throwable) {
                 lastError.value = t.message ?: t.toString()
             }
         }
     }
 
-    private suspend fun waitForAngleChange(requestId: Long, before: Float?): Boolean {
-        // If another move request comes in, this one becomes obsolete.
+    // Sends a step command and confirms acceptance by watching for the device's
+    // target angle to change. The device changes its target the moment a step is
+    // accepted, so this is reliable and immediate; the measured angle catches up
+    // later. A move is only rejected when the device is already at its limit.
+    private suspend fun sendMove(c: WallterBleClient, mask: Byte) {
+        val reqId = ++moveRequestId
+        val before = try { c.readAngles().targetDeg } catch (_: Throwable) { targetAngleDeg.value }
+        c.sendButtons(mask)
+        val accepted = waitForTargetChange(c, reqId, before)
+        if (!accepted) {
+            lastError.value = "Already at limit"
+        }
+    }
+
+    private suspend fun waitForTargetChange(c: WallterBleClient, requestId: Long, before: Float?): Boolean {
         val startMs = System.currentTimeMillis()
         val timeoutMs = 1_500L
-        val epsilon = 0.25f
+        val epsilon = 0.05f
 
         while (System.currentTimeMillis() - startMs < timeoutMs) {
+            // A newer press supersedes this one.
             if (requestId != moveRequestId) return true
             if (!isConnected.value) return true
 
-            val now = currentAngleDeg.value
-            val changed = when {
-                before == null && now != null -> true
-                before != null && now == null -> false
-                before != null && now != null -> kotlin.math.abs(now - before) >= epsilon
-                else -> false
+            val now = try { c.readAngles().targetDeg } catch (_: Throwable) { null }
+            if (now != null) {
+                targetAngleDeg.value = now
+                val changed = when {
+                    before == null -> true
+                    else -> kotlin.math.abs(now - before) >= epsilon
+                }
+                if (changed) return true
             }
-            if (changed) return true
-            delay(100)
+            delay(150)
         }
         return false
     }
@@ -620,6 +619,7 @@ class MainViewModel : ViewModel() {
                 c.isConnected.collect { connected ->
                     if (!connected) {
                         currentAngleDeg.value = null
+                        targetAngleDeg.value = null
                         lastAngleUpdateMs = 0L
                         deviceFirmwareVersion.value = null
                         deviceSettings.value = null
@@ -647,13 +647,17 @@ class MainViewModel : ViewModel() {
                         android.util.Log.w("MainViewModel", "readDeviceName failed", t)
                     }
 
-                    // Seed test angle from the first read if possible.
+                    // Continuously stream the current angle (and target) from the device.
                     while (c.isConnected.value) {
                         try {
-                            val a = c.readAngleDeg()
+                            val r = c.readAngles()
+                            val a = r.currentDeg
+                            if (r.targetDeg != null) {
+                                targetAngleDeg.value = r.targetDeg
+                            }
                             if (a != null) {
                                 currentAngleDeg.value = a
-                                testAngleDeg.value = a
+                                lastAngleUpdateMs = System.currentTimeMillis()
                                 lastAngleUpdateMs = System.currentTimeMillis()
                             } else {
                                 val now = System.currentTimeMillis()
@@ -668,7 +672,7 @@ class MainViewModel : ViewModel() {
                                 currentAngleDeg.value = null
                             }
                         }
-                        delay(500)
+                        delay(300)
                     }
                 }
             }

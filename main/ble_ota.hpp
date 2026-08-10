@@ -15,9 +15,13 @@ struct ButtonEvents {
 // Requires Bluetooth + NimBLE enabled in sdkconfig.
 void init();
 
-// Publishes the current/target angle (degrees) for the app UI.
+// Publishes the current (measured) angle (degrees) for the app UI.
 // Safe to call from the main loop.
 void set_current_angle_deg(float angle_deg);
+
+// Publishes the current target angle (degrees) for the app UI.
+// Safe to call from the main loop.
+void set_target_angle_deg(float target_deg);
 
 // Returns (and clears) any button-like commands received over BLE.
 // Intended to be called from the main loop thread.

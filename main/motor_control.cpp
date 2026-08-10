@@ -636,6 +636,10 @@ void handle_buttons(bool extend_event, bool retract_event) {
     // Accept target changes even if it requires reversing direction.
     // This avoids getting "stuck" extending at a high target if the user decides to retract.
     *g_ctx.target_idx = (uint32_t)new_idx;
+    // Rebaseline progress to the current angle so the bar reflects travel toward
+    // the new target, even when the direction (command) is unchanged.
+    g_progress_start_angle_deg = current_deg;
+    g_progress_start_ticks = g_ctx.motors[g_ctx.master_motor_index].getPosition();
     int decided = decide_command_for_target(pos_x10,
                                            tgt_x10,
                                            wallter::CMD_STOP,

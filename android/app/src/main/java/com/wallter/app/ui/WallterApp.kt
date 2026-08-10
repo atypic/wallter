@@ -178,7 +178,8 @@ fun WallterApp(viewModel: MainViewModel) {
             if (mode == Mode.Control) {
                 ControlSection(
                     enabled = true,
-                    angleDeg = ui.currentAngleDeg ?: ui.testAngleDeg,
+                    angleDeg = ui.currentAngleDeg,
+                    targetDeg = ui.targetAngleDeg,
                     onUp = { viewModel.sendAngleUp() },
                     onDown = { viewModel.sendAngleDown() },
                 )
@@ -329,18 +330,29 @@ private fun ConnectionSection(
 private fun ControlSection(
     enabled: Boolean,
     angleDeg: Float?,
+    targetDeg: Float?,
     onUp: () -> Unit,
     onDown: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Angle", style = MaterialTheme.typography.titleMedium)
-        Text("Current: ${angleDeg?.let { "${it.toInt()}°" } ?: "—"}")
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text("Current angle", style = MaterialTheme.typography.titleMedium)
+            Text(
+                text = angleDeg?.let { "${it.toInt()}°" } ?: "—",
+                style = MaterialTheme.typography.displayLarge,
+                fontWeight = FontWeight.Bold,
+            )
+            Text("Target: ${targetDeg?.let { "${it.toInt()}°" } ?: "—"}")
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = onUp, enabled = enabled, modifier = Modifier.weight(1f)) {
-                Text("Higher angle")
+                Text("▲")
             }
             Button(onClick = onDown, enabled = enabled, modifier = Modifier.weight(1f)) {
-                Text("Lower angle")
+                Text("▼")
             }
         }
 

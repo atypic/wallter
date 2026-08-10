@@ -276,6 +276,7 @@ extern "C" void app_main(void) {
                 display.update_target_view(tgt_angle, pct);
             }
             wallter::ble_ota::set_current_angle_deg(cur_angle);
+            wallter::ble_ota::set_target_angle_deg(g_target_angles[g_target_idx]);
             // v2.0.7: stall/error checks disabled in direct-drive build.
             // wallter::control::error_check_motor_positions();
         }

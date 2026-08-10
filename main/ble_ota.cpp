@@ -136,6 +136,7 @@ static SettingsWriteCb g_settings_write_cb = nullptr;
 
 // Angle is stored as raw float32 bits to avoid tearing.
 static uint32_t g_angle_bits = 0;
+static uint32_t g_target_bits = 0;
 
 static uint32_t angle_bits_get() {
     return __atomic_load_n(&g_angle_bits, __ATOMIC_ACQUIRE);
@@ -145,11 +146,26 @@ static void angle_bits_set(uint32_t bits) {
     __atomic_store_n(&g_angle_bits, bits, __ATOMIC_RELEASE);
 }
 
+static uint32_t target_bits_get() {
+    return __atomic_load_n(&g_target_bits, __ATOMIC_ACQUIRE);
+}
+
+static void target_bits_set(uint32_t bits) {
+    __atomic_store_n(&g_target_bits, bits, __ATOMIC_RELEASE);
+}
+
 void set_current_angle_deg(float angle_deg) {
     uint32_t bits = 0;
     static_assert(sizeof(bits) == sizeof(angle_deg));
     memcpy(&bits, &angle_deg, sizeof(bits));
     angle_bits_set(bits);
+}
+
+void set_target_angle_deg(float target_deg) {
+    uint32_t bits = 0;
+    static_assert(sizeof(bits) == sizeof(target_deg));
+    memcpy(&bits, &target_deg, sizeof(bits));
+    target_bits_set(bits);
 }
 
 void set_settings_callbacks(SettingsReadCb read_cb, SettingsWriteCb write_cb) {
@@ -392,9 +408,9 @@ static int gatt_access_buttons(uint16_t /*conn_handle*/, uint16_t /*attr_handle*
 
 static int gatt_access_angle(uint16_t /*conn_handle*/, uint16_t /*attr_handle*/,
                              struct ble_gatt_access_ctxt *ctxt, void * /*arg*/) {
-    // Read-only float32 little-endian.
-    uint32_t bits = angle_bits_get();
-    int rc = os_mbuf_append(ctxt->om, &bits, sizeof(bits));
+    // Read-only: current angle float32 LE followed by target angle float32 LE.
+    uint32_t buf[2] = { angle_bits_get(), target_bits_get() };
+    int rc = os_mbuf_append(ctxt->om, buf, sizeof(buf));
     return (rc == 0) ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 

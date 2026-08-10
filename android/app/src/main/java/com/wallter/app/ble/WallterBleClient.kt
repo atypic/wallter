@@ -239,6 +239,24 @@ class WallterBleClient(private val context: Context) {
         return Float.fromBits(bits)
     }
 
+    data class AngleReading(val currentDeg: Float?, val targetDeg: Float?)
+
+    // Reads current angle (float32 LE) followed by target angle (float32 LE).
+    // Older firmware only returns the 4-byte current angle; targetDeg is null then.
+    suspend fun readAngles(): AngleReading {
+        val chr = angle ?: return AngleReading(null, null)
+        val bytes = readCharacteristic(chr)
+        fun floatAt(off: Int): Float? {
+            if (bytes.size < off + 4) return null
+            val bits = (bytes[off].toInt() and 0xff) or
+                ((bytes[off + 1].toInt() and 0xff) shl 8) or
+                ((bytes[off + 2].toInt() and 0xff) shl 16) or
+                ((bytes[off + 3].toInt() and 0xff) shl 24)
+            return Float.fromBits(bits)
+        }
+        return AngleReading(currentDeg = floatAt(0), targetDeg = floatAt(4))
+    }
+
     data class DeviceSettings(
         val minAngleDeg: Int,
         val maxAngleDeg: Int,
