@@ -10,6 +10,8 @@ struct ButtonEvents {
 	bool retract;
 	bool stop;
 	bool home;
+	bool jog_out;
+	bool jog_in;
 };
 
 // Initializes BLE (NimBLE) and starts advertising an OTA GATT service.

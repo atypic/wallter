@@ -96,6 +96,8 @@ enum : uint8_t {
     kBtnRetract = 0x02,
     kBtnStop = 0x04,
     kBtnHome = 0x08,
+    kBtnJogOut = 0x10,  // manual drive out; must be repeated to keep running
+    kBtnJogIn = 0x20,   // manual drive in; must be repeated to keep running
 };
 
 enum class State : uint8_t {
@@ -206,6 +208,8 @@ ButtonEvents poll_button_events() {
         .retract = (bits & kBtnRetract) != 0,
         .stop = (bits & kBtnStop) != 0,
         .home = (bits & kBtnHome) != 0,
+        .jog_out = (bits & kBtnJogOut) != 0,
+        .jog_in = (bits & kBtnJogIn) != 0,
     };
 }
 
@@ -391,7 +395,7 @@ static int gatt_access_status(uint16_t /*conn_handle*/, uint16_t /*attr_handle*/
 static int gatt_access_buttons(uint16_t /*conn_handle*/, uint16_t /*attr_handle*/,
                                struct ble_gatt_access_ctxt *ctxt, void * /*arg*/) {
     // Buttons characteristic: one-byte bitmask of button-like events.
-    // 0x01=extend, 0x02=retract, 0x04=stop, 0x08=home
+    // 0x01=extend, 0x02=retract, 0x04=stop, 0x08=home, 0x10=manual out, 0x20=manual in
     uint8_t b = 0;
     uint16_t copied = 0;
     int rc = ble_hs_mbuf_to_flat(ctxt->om, &b, sizeof(b), &copied);
@@ -402,7 +406,7 @@ static int gatt_access_buttons(uint16_t /*conn_handle*/, uint16_t /*attr_handle*
         return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
     }
 
-    uint8_t masked = (uint8_t)(b & (kBtnExtend | kBtnRetract | kBtnStop | kBtnHome));
+    uint8_t masked = (uint8_t)(b & (kBtnExtend | kBtnRetract | kBtnStop | kBtnHome | kBtnJogOut | kBtnJogIn));
     if (masked != 0) {
         (void)__atomic_fetch_or(&g_btn_events, masked, __ATOMIC_RELEASE);
     }

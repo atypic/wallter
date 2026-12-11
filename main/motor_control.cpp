@@ -83,6 +83,14 @@ static bool     g_home_motor_done[NUM_MOTORS] = {false};
 static bool g_pick_target_from_angle = false;
 static constexpr float kAtTargetToleranceDeg = 1.0f;
 
+// Manual drive dead-man: motors stop unless jog() is called again within this time.
+static constexpr uint32_t kJogHoldMs = 700;
+static uint64_t g_jog_deadline_ms = 0;
+
+static inline bool is_jog(int cmd) {
+    return cmd == wallter::CMD_JOG_OUT || cmd == wallter::CMD_JOG_IN;
+}
+
 static constexpr uint32_t kHomeMinRuntimeMs   = 500;     // ignore the first 0.5 s
 static constexpr uint32_t kHomeStableMs       = 5000;    // 5 s of "no movement"
 static constexpr float    kHomeAngleStableDeg = 0.5f;    // tolerance window (°)
@@ -273,7 +281,12 @@ void set_command(int cmd) {
         g_ctx.display->set_view(LCD_HOMING_VIEW);
     }
 
-    if (cmd == wallter::CMD_EXTEND || cmd == wallter::CMD_RETRACT || cmd == wallter::CMD_HOME) {
+    if (is_jog(cmd)) {
+        // After manual drive the target index no longer says where the wall is.
+        g_pick_target_from_angle = true;
+    }
+
+    if (cmd == wallter::CMD_EXTEND || cmd == wallter::CMD_RETRACT || cmd == wallter::CMD_HOME || is_jog(cmd)) {
         g_ctx.display->set_refresh_rate(1.0f);
         reset_idle_timer();
         for (int i = 0; i < g_ctx.num_motors; ++i) {
@@ -317,9 +330,10 @@ static int32_t get_master_motor_speed() {
     // acceleration ramp, no follower headroom subtraction.
     uint32_t max_speed = (uint32_t)MAXSPEED;
     const bool homing_out = (g_current_cmd == wallter::CMD_HOME) && !g_homing_retracts;
-    if (g_current_cmd == wallter::CMD_EXTEND || homing_out) {
+    if (g_current_cmd == wallter::CMD_EXTEND || g_current_cmd == wallter::CMD_JOG_OUT || homing_out) {
         if (g_ctx.max_extend_speed > 0) max_speed = (uint32_t)g_ctx.max_extend_speed;
-    } else if (g_current_cmd == wallter::CMD_RETRACT || g_current_cmd == wallter::CMD_HOME) {
+    } else if (g_current_cmd == wallter::CMD_RETRACT || g_current_cmd == wallter::CMD_JOG_IN ||
+               g_current_cmd == wallter::CMD_HOME) {
         if (g_ctx.max_retract_speed > 0) max_speed = (uint32_t)g_ctx.max_retract_speed;
     }
 
@@ -332,6 +346,16 @@ static int32_t get_master_motor_speed() {
 #else
     float current_deg = wallter::accel::read_angle_deg();
 #endif
+
+    if (is_jog(g_current_cmd)) {
+        // Manual drive has no target; it runs until released or the dead-man expires.
+        if (now_ms() > g_jog_deadline_ms) {
+            ESP_LOGI(TAG, "Manual drive released; stopping");
+            set_command(wallter::CMD_STOP);
+            return 0;
+        }
+        return (g_current_cmd == wallter::CMD_JOG_IN) ? -(int32_t)return_speed : (int32_t)return_speed;
+    }
 
     if (g_current_cmd == wallter::CMD_HOME) {
         uint64_t n = now_ms();
@@ -478,6 +502,15 @@ void iterate() {
             int32_t spd = (g_home_by_encoders && g_home_motor_done[m]) ? 0 : master_speed;
             g_ctx.motors[m].setSpeed(spd);
             g_applied_speed[m] = spd;
+        }
+        return;
+    }
+
+    // Manual drive: same direct command to every motor, encoders ignored.
+    if (is_jog(g_current_cmd)) {
+        for (int m = 0; m < g_ctx.num_motors; ++m) {
+            g_ctx.motors[m].setSpeed(master_speed);
+            g_applied_speed[m] = master_speed;
         }
         return;
     }
@@ -792,6 +825,16 @@ void set_home_retracted(bool retracted) {
     // May be called from the BLE task. Only the stored preference changes here;
     // a homing run already in progress keeps the direction it latched at start.
     g_ctx.home_retracted = retracted;
+}
+
+void jog(int dir) {
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+    (void)dir;  // manual drive would bypass the angle targets of this profile
+#else
+    if (dir == 0 || g_current_cmd == wallter::CMD_HOME) return;
+    g_jog_deadline_ms = now_ms() + kJogHoldMs;
+    set_command(dir > 0 ? wallter::CMD_JOG_OUT : wallter::CMD_JOG_IN);
+#endif
 }
 
 void select_next_target_from_angle() {

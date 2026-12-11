@@ -220,6 +220,12 @@ class MainViewModel : ViewModel() {
     /** Drives all actuators to the configured end stop to level them, then to the minimum angle. */
     fun sendLevelActuators() = sendPlainButton(WallterUuids.BTN_HOME)
 
+    /**
+     * Manual drive, encoders ignored. The device keeps running only while this
+     * is repeated (about every 150 ms); call [sendStop] on release.
+     */
+    fun sendJog(out: Boolean) = sendPlainButton(if (out) WallterUuids.BTN_JOG_OUT else WallterUuids.BTN_JOG_IN)
+
     private fun sendPlainButton(mask: Byte) {
         val c = client ?: return
         viewModelScope.launch {

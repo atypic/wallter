@@ -29,4 +29,6 @@ object WallterUuids {
     const val BTN_RETRACT: Byte = 0x02
     const val BTN_STOP: Byte = 0x04
     const val BTN_HOME: Byte = 0x08
+    const val BTN_JOG_OUT: Byte = 0x10
+    const val BTN_JOG_IN: Byte = 0x20
 }

@@ -380,6 +380,9 @@ extern "C" void app_main(void) {
                 if (kUpdateIdleAngle || prev_cmd != wallter::CMD_STOP) {
                     display.update_current_view(cur_angle);
                 }
+            } else if (cur_cmd == wallter::CMD_JOG_OUT || cur_cmd == wallter::CMD_JOG_IN) {
+                // Manual drive has no target; show the live angle.
+                display.update_current_view(cur_angle);
             } else {
                 float tgt_angle   = g_target_angles[g_target_idx];
                 float start_angle = wallter::control::progress_start_angle_deg();
@@ -575,6 +578,10 @@ static void handle_buttons() {
     }
     if (ble.home) {
         wallter::control::set_command(wallter::CMD_HOME);
+    }
+    // Manual drive from the app; the app repeats the command while a button is held.
+    if (ble.jog_out != ble.jog_in && !ble.stop) {
+        wallter::control::jog(ble.jog_out ? 1 : -1);
     }
 
     wallter::control::handle_buttons(e.extend || ble.extend, e.retract || ble.retract);

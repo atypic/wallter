@@ -81,6 +81,12 @@ bool homing_retracts();
 // target above/below the measured angle instead of stepping the index.
 void select_next_target_from_angle();
 
+// Manual drive: run all motors out (dir > 0) or in (dir < 0) with the same
+// command, ignoring the encoders and the angle targets. Must be called again
+// at least every kJogHoldMs or the motors stop (dead-man). Ignored while
+// levelling, and unavailable in the 25 degree profile.
+void jog(int dir);
+
 // DANGER: disables encoder-based synchronisation between motors.
 void set_ignore_motor_feedback(bool ignore);
 

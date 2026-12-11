@@ -303,6 +303,10 @@ Write a 1-byte bitmask representing one or more button-like events:
 - `0x02` = Retract (angle down)
 - `0x04` = Stop
 - `0x08` = Level actuators (home)
+- `0x10` = Manual drive out
+- `0x20` = Manual drive in
+
+Manual drive runs all motors with the same command, ignoring the encoders and the angle targets. It is a dead-man control: the motors stop unless the command is repeated at least every 700 ms (the app repeats it every 150 ms while a button is held and sends Stop on release). It is ignored while levelling and unavailable in the 25° profile.
 
 Notes:
 - Events are latched until the main loop consumes them.

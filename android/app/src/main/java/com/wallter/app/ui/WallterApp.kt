@@ -8,6 +8,8 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -210,6 +212,7 @@ fun WallterApp(viewModel: MainViewModel) {
                     LevelActuatorsSection(
                         onStop = { viewModel.sendStop() },
                         onLevel = { viewModel.sendLevelActuators() },
+                        onJog = { out -> viewModel.sendJog(out) },
                     )
 
                     Spacer(modifier = Modifier.height(8.dp))
@@ -513,9 +516,38 @@ private fun MaintenanceSection(
 }
 
 @Composable
+private fun HoldToDriveButton(
+    label: String,
+    onTick: () -> Unit,
+    onRelease: () -> Unit,
+) {
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    var wasPressed by remember { mutableStateOf(false) }
+
+    // Repeat the command while held (the device stops by itself if these stop
+    // arriving), and send an explicit stop on release.
+    LaunchedEffect(pressed) {
+        if (pressed) {
+            wasPressed = true
+            while (true) {
+                onTick()
+                kotlinx.coroutines.delay(150)
+            }
+        } else if (wasPressed) {
+            wasPressed = false
+            onRelease()
+        }
+    }
+
+    OutlinedButton(onClick = {}, interactionSource = source) { Text(label) }
+}
+
+@Composable
 private fun LevelActuatorsSection(
     onStop: () -> Unit,
     onLevel: () -> Unit,
+    onJog: (Boolean) -> Unit,
 ) {
     var confirmLevel by remember { mutableStateOf(false) }
 
@@ -531,6 +563,15 @@ private fun LevelActuatorsSection(
                 colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
             ) { Text("Stop") }
             OutlinedButton(onClick = { confirmLevel = true }) { Text("Level actuators") }
+        }
+        Text("Manual drive", style = MaterialTheme.typography.titleSmall)
+        Text(
+            "Hold to drive all actuators together. Encoder feedback and the angle limits are ignored, so nothing keeps the actuators level or stops them before their end stops. Release to stop.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            HoldToDriveButton(label = "Hold: drive out", onTick = { onJog(true) }, onRelease = onStop)
+            HoldToDriveButton(label = "Hold: drive in", onTick = { onJog(false) }, onRelease = onStop)
         }
     }
 
