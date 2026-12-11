@@ -27,6 +27,13 @@ struct Context {
     uint8_t max_retract_speed{0};
     // Minimum motor speed (0 = use compile-time MINSPEED).
     uint8_t min_speed{0};
+
+    // Which end of travel homing drives to: false = fully extended, true = fully retracted.
+    bool home_retracted{false};
+
+    // DANGER: when set, encoder feedback is ignored. Every motor gets the same
+    // command and nothing keeps them level; the angle is the only feedback.
+    bool ignore_motor_feedback{false};
 };
 
 void init(const Context &ctx);
@@ -63,6 +70,19 @@ float progress_start_angle_deg();
 void reset_tick_counters(uint32_t m, bool all);
 void reset_motor_positions();
 void reset_idle_timer();
+
+// Selects which end of travel homing drives to. Takes effect on the next homing run.
+void set_home_retracted(bool retracted);
+// Direction of the current (or most recent) homing run: true = retracting.
+bool homing_retracts();
+
+// After a start without homing the target index does not describe where the
+// wall is. Call this so the next button press from standstill picks the first
+// target above/below the measured angle instead of stepping the index.
+void select_next_target_from_angle();
+
+// DANGER: disables encoder-based synchronisation between motors.
+void set_ignore_motor_feedback(bool ignore);
 
 // Fatal error handler (never returns)
 void panicf(const char *fmt, ...);

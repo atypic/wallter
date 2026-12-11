@@ -1,7 +1,26 @@
 menu "Wallter"
 
+config WALLTER_COMMISSIONING
+    bool "Angle commissioning with motor output disabled"
+    default n
+    help
+        Display and report the mounted angle over BLE without commanding
+        motion. Homing, motion diagnostics, and motor commands are unavailable
+        in this build. Keep the actuators disconnected during commissioning.
+
+config WALLTER_TRAVEL_LIMIT_25
+    bool "Enable the 25 degree minimum-angle profile"
+    depends on !WALLTER_COMMISSIONING
+    default n
+    help
+        Require targets of at least 30 degrees and inhibit motion at or below
+        27 degrees to leave a margin before the ceiling at 25 degrees.
+        Requires the mounted accelerometer angle to increase on extension.
+        Disables homing and all direct-drive tests for this installation.
+
 config WALLTER_FACTORY_TEST
     bool "Enable factory pin test mode"
+    depends on !WALLTER_COMMISSIONING && !WALLTER_TRAVEL_LIMIT_25
     default n
     help
         When enabled, the firmware boots into a factory-line test routine instead

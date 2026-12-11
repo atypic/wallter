@@ -35,7 +35,8 @@ class Display {
     void trigger_refresh();
 
     void update_current_view(float cur_angle);
-    void update_target_view(float target_angle, uint8_t percent);
+    // current_angle is shown next to the target when given (NAN = target only).
+    void update_target_view(float target_angle, uint8_t percent, float current_angle = __builtin_nanf(""));
     void update_homing_view();
     void update_manual_view(long pos_ticks);
     void update_manual_view_raw(const char *line1, const char *line2);

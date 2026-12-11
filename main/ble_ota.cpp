@@ -25,6 +25,7 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 
+#include <cmath>
 #include <string.h>
 
 namespace wallter::ble_ota {
@@ -146,9 +147,11 @@ static void angle_bits_set(uint32_t bits) {
     __atomic_store_n(&g_angle_bits, bits, __ATOMIC_RELEASE);
 }
 
+#if !CONFIG_WALLTER_COMMISSIONING
 static uint32_t target_bits_get() {
     return __atomic_load_n(&g_target_bits, __ATOMIC_ACQUIRE);
 }
+#endif
 
 static void target_bits_set(uint32_t bits) {
     __atomic_store_n(&g_target_bits, bits, __ATOMIC_RELEASE);
@@ -408,9 +411,17 @@ static int gatt_access_buttons(uint16_t /*conn_handle*/, uint16_t /*attr_handle*
 
 static int gatt_access_angle(uint16_t /*conn_handle*/, uint16_t /*attr_handle*/,
                              struct ble_gatt_access_ctxt *ctxt, void * /*arg*/) {
+#if CONFIG_WALLTER_COMMISSIONING
+    uint32_t bits = angle_bits_get();
+    float angle;
+    memcpy(&angle, &bits, sizeof(angle));
+    if (!std::isfinite(angle)) return 0;
+    int rc = os_mbuf_append(ctxt->om, &bits, sizeof(bits));
+#else
     // Read-only: current angle float32 LE followed by target angle float32 LE.
     uint32_t buf[2] = { angle_bits_get(), target_bits_get() };
     int rc = os_mbuf_append(ctxt->om, buf, sizeof(buf));
+#endif
     return (rc == 0) ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
@@ -419,13 +430,26 @@ static int gatt_access_settings(uint16_t /*conn_handle*/, uint16_t /*attr_handle
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
         if (!g_settings_read_cb) return BLE_ATT_ERR_UNLIKELY;
         Settings s = g_settings_read_cb();
-        uint8_t buf[6] = {s.min_angle_deg, s.max_angle_deg, (uint8_t)s.angle_offset_tenths,
-                          s.max_extend_speed, s.max_retract_speed, s.min_speed};
-        int rc = os_mbuf_append(ctxt->om, buf, sizeof(buf));
+        uint8_t buf[10] = {s.min_angle_deg, s.max_angle_deg, (uint8_t)s.angle_offset_tenths,
+                           s.max_extend_speed, s.max_retract_speed, s.min_speed,
+                           (uint8_t)s.run_boot_self_test.value_or(false),
+                           (uint8_t)s.home_retracted.value_or(false),
+                           (uint8_t)s.ignore_motor_feedback.value_or(false),
+                           (uint8_t)s.home_on_startup.value_or(false)};
+        // Optional trailing bytes, each requiring the one before it:
+        // [6] boot self-test, [7] home position, [8] ignore motor feedback, [9] home on startup.
+        const bool present[] = {s.run_boot_self_test.has_value(), s.home_retracted.has_value(),
+                                s.ignore_motor_feedback.has_value(), s.home_on_startup.has_value()};
+        size_t len = 6;
+        for (bool p : present) {
+            if (!p) break;
+            ++len;
+        }
+        int rc = os_mbuf_append(ctxt->om, buf, len);
         return (rc == 0) ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     }
     if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
-        uint8_t buf[6] = {0};
+        uint8_t buf[10] = {0};
         uint16_t copied = 0;
         int rc = ble_hs_mbuf_to_flat(ctxt->om, buf, sizeof(buf), &copied);
         if (rc != 0 || copied < 3) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
@@ -437,6 +461,25 @@ static int gatt_access_settings(uint16_t /*conn_handle*/, uint16_t /*attr_handle
         s.max_extend_speed = (copied >= 5) ? buf[3] : 0;
         s.max_retract_speed = (copied >= 5) ? buf[4] : 0;
         s.min_speed = (copied >= 6) ? buf[5] : 0;
+        if (copied >= 7) {
+            if (buf[6] > 1) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            s.run_boot_self_test = buf[6] != 0;
+        }
+        if (copied >= 8) {
+            // 0 = home is fully extended, 1 = home is fully retracted.
+            if (buf[7] > 1) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            s.home_retracted = buf[7] != 0;
+        }
+        if (copied >= 9) {
+            // DANGER: 1 = drive the motors without encoder synchronisation.
+            if (buf[8] > 1) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            s.ignore_motor_feedback = buf[8] != 0;
+        }
+        if (copied >= 10) {
+            // 1 = home at every boot, 0 = start stationary and home only on demand.
+            if (buf[9] > 1) return BLE_ATT_ERR_VALUE_NOT_ALLOWED;
+            s.home_on_startup = buf[9] != 0;
+        }
         ESP_LOGI(TAG, "settings write: min=%u max=%u ofs=%d ext=%u ret=%u min_spd=%u (len=%u)",
                  (unsigned)s.min_angle_deg, (unsigned)s.max_angle_deg,
                  (int)s.angle_offset_tenths, (unsigned)s.max_extend_speed,

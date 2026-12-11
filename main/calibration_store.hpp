@@ -33,6 +33,10 @@ struct CalMeta {
 	uint8_t max_extend_speed;     // 0 = use compile-time MASTER_MAX
 	uint8_t max_retract_speed;    // 0 = use compile-time MASTER_MAX
 	uint8_t min_speed;            // 0 = use compile-time MINSPEED
+	bool run_boot_self_test;
+	bool home_on_startup;         // false = start stationary at the measured angle (default)
+	bool home_retracted;          // false = home is fully extended (default)
+	bool ignore_motor_feedback;   // DANGER: no encoder sync between motors; angle is the only feedback
 };
 
 // Loads min/max angles from NVS if present; otherwise returns defaults.

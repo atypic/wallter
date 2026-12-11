@@ -1,5 +1,6 @@
 #include "esp_log.h"
 #include "esp_timer.h"
+#include <atomic>
 #include <math.h>
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
@@ -18,6 +19,7 @@
 #include "factory_test.hpp"
 #include "ble_ota.hpp"
 #include "logbuf.hpp"
+#include "travel_limit.hpp"
 
 static const char *TAG = "main";
 
@@ -44,9 +46,20 @@ static uint32_t g_target_ticks[MAX_ANGLES] = {0};
 static float g_target_angles[MAX_ANGLES] = {0.0f};
 static uint32_t g_target_idx = 0;
 
-static wallter::calibration::CalMeta g_cal_meta = { (uint8_t)DEFAULT_CAL_MIN_ANGLE, (uint8_t)DEFAULT_CAL_MAX_ANGLE, (int8_t)DEFAULT_ACCEL_ANGLE_OFFSET_TENTHS, 0, 0 };
+static wallter::calibration::CalMeta g_cal_meta{};
 static int g_min_target_idx = 0;
 static int g_max_target_idx = 0;
+
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+static std::atomic<uint32_t> g_pending_angle_range{0};
+static constexpr int kMinTargetAngle = wallter::travel_limit::kMinTargetDeg;
+static constexpr int kMinSettingAngle = kMinTargetAngle;
+static constexpr bool kUpdateIdleAngle = true;
+#else
+static constexpr int kMinTargetAngle = ANGLE_STEP;
+static constexpr int kMinSettingAngle = 0;
+static constexpr bool kUpdateIdleAngle = false;
+#endif
 
 static inline uint64_t now_ms() {
     return (uint64_t)(esp_timer_get_time() / 1000ULL);
@@ -68,6 +81,11 @@ static void dump_calibration_table() {
 static void load_calibration_all() {
     wallter::calibration::load_or_default(g_target_ticks, MAX_ANGLES);
     (void)wallter::calibration::load_meta_or_default(g_cal_meta);
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+    if (g_cal_meta.min_angle_deg < kMinTargetAngle) g_cal_meta.min_angle_deg = kMinTargetAngle;
+    if (g_cal_meta.max_angle_deg < g_cal_meta.min_angle_deg) g_cal_meta.max_angle_deg = g_cal_meta.min_angle_deg;
+    g_pending_angle_range.store((uint32_t(g_cal_meta.max_angle_deg) << 8) | g_cal_meta.min_angle_deg);
+#endif
     apply_calibration_meta_and_shift();
 
     // Apply accelerometer angle offset from calibration.
@@ -89,16 +107,14 @@ static void load_calibration_all() {
 // Rebuilds the target angle table after homing completes.
 // The table always starts at the calibrated min angle and goes up in
 // ANGLE_STEP increments to the calibrated max.
-static void rebuild_target_table() {
+static void rebuild_target_table(int min_deg, int max_deg) {
     float home_deg = wallter::accel::read_angle_deg();
 
     // User-configured min, snapped up to a step boundary.
-    int min_deg = (int)g_cal_meta.min_angle_deg;
     min_deg = ((min_deg + ANGLE_STEP - 1) / ANGLE_STEP) * ANGLE_STEP;
-    if (min_deg < ANGLE_STEP) min_deg = ANGLE_STEP;
+    if (min_deg < kMinTargetAngle) min_deg = kMinTargetAngle;
 
     // User-configured max, snapped down to a step boundary.
-    int max_deg = (int)g_cal_meta.max_angle_deg;
     max_deg = (max_deg / ANGLE_STEP) * ANGLE_STEP;
     if (max_deg > HIGHEST_ANGLE) max_deg = HIGHEST_ANGLE;
     if (max_deg < min_deg) max_deg = min_deg;
@@ -127,6 +143,36 @@ static void rebuild_target_table() {
     display.update_target_view(g_target_angles[0], 0);
 }
 
+#if !CONFIG_WALLTER_TRAVEL_LIMIT_25
+// Startup without homing: stay where the wall is and work from the measured angle.
+static void start_without_homing() {
+    // Let the accelerometer filter settle before trusting the first reading.
+    for (int i = 0; i < 20; ++i) {
+        wallter::accel::update();
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    rebuild_target_table(g_cal_meta.min_angle_deg, g_cal_meta.max_angle_deg);
+
+    // Show the nearest target as the current one; the first button press picks
+    // the real next target from the measured angle.
+    float angle = wallter::accel::read_angle_deg();
+    int nearest = g_min_target_idx;
+    for (int i = g_min_target_idx; i <= g_max_target_idx; ++i) {
+        if (fabsf(g_target_angles[i] - angle) < fabsf(g_target_angles[nearest] - angle)) nearest = i;
+    }
+    g_target_idx = (uint32_t)nearest;
+    wallter::control::select_next_target_from_angle();
+    wallter::control::set_command(wallter::CMD_STOP);
+
+    ESP_LOGI(TAG, "Started without homing at %.1f° (nearest target %.1f°)",
+             (double)angle, (double)g_target_angles[nearest]);
+    display.update_current_view(angle);
+    display.set_next_view(LCD_TARGET_VIEW);
+    display.set_view(LCD_TARGET_VIEW);
+}
+#endif
+
 // Motor control state machine lives in wallter::control
 
 
@@ -141,9 +187,37 @@ extern "C" void app_main(void) {
     // NVS for calibration persistence
     wallter::calibration::init_nvs();
     load_calibration_all();
+#if !CONFIG_WALLTER_TRAVEL_LIMIT_25
+    const bool run_boot_self_test = g_cal_meta.run_boot_self_test;
+#endif
 
     setup();
 
+#if CONFIG_WALLTER_COMMISSIONING
+    ESP_LOGI(TAG, "Angle commissioning: motor output disabled");
+    display.set_view(LCD_MANUAL_VIEW);
+    display.set_next_view(LCD_MANUAL_VIEW);
+    while (true) {
+        if (wallter::accel::update()) {
+            float angle = wallter::accel::read_angle_deg();
+            char reading[17];
+            snprintf(reading, sizeof(reading), "Angle %.1f deg", (double)angle);
+            display.update_manual_view_raw("Motors disabled", reading);
+            wallter::ble_ota::set_current_angle_deg(angle);
+        } else {
+            display.update_manual_view_raw("Motors disabled", "No angle sample");
+            wallter::ble_ota::set_current_angle_deg(NAN);
+        }
+        display.refresh();
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+#endif
+
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+    // This installation starts stationary. Diagnostics and homing bypass angle targets.
+    wallter::inputs::clear_button_events();
+    int prev_cmd = wallter::CMD_STOP;
+#else
     wallter::modes::Services svc;
     svc.display = &display;
     svc.motors = motors;
@@ -164,8 +238,9 @@ extern "C" void app_main(void) {
     // Boot behavior (legacy-compatible):
     // - Hold EXTEND (only) at boot -> boot menu
     // - Hold BOTH at boot -> skip auto self-test
-    // - Otherwise -> auto self-test then home
+    // - Otherwise -> run the configured self-test, then home
     bool boot_menu = wallter::inputs::boot_menu_requested();
+    bool home_requested = false;  // set by Home now in the boot menu
     bool skip_self_test = wallter::inputs::boot_skip_self_test_requested();
 
     if (boot_menu) {
@@ -195,6 +270,17 @@ extern "C" void app_main(void) {
                 wallter::modes::run_cal_accel_mode(svc);
             } else if (choice == wallter::modes::MENU_SET_SPEED) {
                 wallter::modes::run_set_speed_mode(svc);
+            } else if (choice == wallter::modes::MENU_SET_HOME) {
+                wallter::modes::run_set_home_position_mode(svc);
+            } else if (choice == wallter::modes::MENU_SET_BOOT_TEST) {
+                wallter::modes::run_set_boot_self_test_mode(svc);
+            } else if (choice == wallter::modes::MENU_SET_MOTOR_FEEDBACK) {
+                wallter::modes::run_set_motor_feedback_mode(svc);
+            } else if (choice == wallter::modes::MENU_SET_HOME_ON_START) {
+                wallter::modes::run_set_home_on_startup_mode(svc);
+            } else if (choice == wallter::modes::MENU_HOME_NOW) {
+                home_requested = true;
+                exit_menu = true;
             } else {
                 display.print("Jog mode", "Starting...");
                 wallter::modes::run_jog_mode(svc);
@@ -204,31 +290,53 @@ extern "C" void app_main(void) {
             load_calibration_all();
             wallter::control::update_limits(g_min_target_idx, g_max_target_idx);
             wallter::control::update_speeds(g_cal_meta.max_extend_speed, g_cal_meta.max_retract_speed, g_cal_meta.min_speed);
+            wallter::control::set_home_retracted(g_cal_meta.home_retracted);
+            wallter::control::set_ignore_motor_feedback(g_cal_meta.ignore_motor_feedback);
             wallter::inputs::clear_button_events();
         }
 
         wallter::inputs::clear_boot_menu_requested();
         wallter::inputs::clear_skip_self_test_requested();
     } else {
-        // v2.0.7: self-test removed in favor of direct drive. Always skip.
-        ESP_LOGI(TAG, "Normal boot: self-test disabled (direct-drive build)");
-        (void)skip_self_test;
+        // The self-test checks encoder ticks, so it is pointless (and would halt
+        // the device) when the user has chosen to ignore motor feedback.
+        const bool ignore_feedback = g_cal_meta.ignore_motor_feedback;
+        if (run_boot_self_test && !skip_self_test && !ignore_feedback) {
+            wallter::modes::run_self_test_sequence(svc);
+        } else {
+            ESP_LOGI(TAG, "Normal boot: self-test skipped (%s)",
+                     skip_self_test ? "both buttons held"
+                     : (run_boot_self_test ? "motor feedback ignored" : "disabled in settings"));
+        }
 
         wallter::inputs::clear_button_events();
         wallter::inputs::clear_skip_self_test_requested();
     }
 
-    // Self testing done or skipped, let's go home.
-    display.update_homing_view();
-    display.set_view(LCD_HOMING_VIEW);
+    // Self testing done or skipped. Home only if configured (or asked for in the menu);
+    // otherwise start stationary at the measured angle, without moving.
+    int prev_cmd = wallter::CMD_STOP;
+    if (g_cal_meta.home_on_startup || home_requested) {
+        display.update_homing_view();
+        display.set_view(LCD_HOMING_VIEW);
 
-    // Make sure we reset idle timer since we've been using the motors.
-    wallter::control::reset_idle_timer();
-    wallter::control::set_command(wallter::CMD_HOME);
-
+        // Make sure we reset idle timer since we've been using the motors.
+        wallter::control::reset_idle_timer();
+        wallter::control::set_command(wallter::CMD_HOME);
+        prev_cmd = wallter::CMD_HOME;
+    } else {
+        start_without_homing();
+    }
     // this is the main loop
-    int prev_cmd = wallter::CMD_HOME;
+#endif
     while (1) {
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+        uint32_t range = g_pending_angle_range.exchange(0);
+        if (range != 0) {
+            wallter::control::set_command(wallter::CMD_STOP);
+            rebuild_target_table(range & 0xff, range >> 8);
+        }
+#endif
         // Handle buttons in a dedicated function (Arduino-style)
         handle_buttons();
 
@@ -237,18 +345,24 @@ extern "C" void app_main(void) {
         // Rebuild target table whenever homing completes.
         int cur_cmd = wallter::control::command();
         if (prev_cmd == wallter::CMD_HOME && cur_cmd == wallter::CMD_STOP) {
-            rebuild_target_table();
+            rebuild_target_table(g_cal_meta.min_angle_deg, g_cal_meta.max_angle_deg);
 
-            // Auto-extend to the calibrated minimum if we're below it.
+            // The starting position is always the minimum target, whichever end we homed to.
+            g_target_idx = 0;
             float home_angle = wallter::control::master_angle_deg();
             float first_target = g_target_angles[0];
             if (home_angle < first_target - 0.3f) {
                 ESP_LOGI(TAG, "Auto-extending from %.1f° to min target %.1f°",
                          (double)home_angle, (double)first_target);
-                g_target_idx = 0;
                 wallter::control::set_command(wallter::CMD_EXTEND);
+            } else if (home_angle > first_target + 0.3f && !wallter::control::homing_retracts()) {
+                // Homed at the extended end: come back down to the minimum.
+                // (After a retracted home we are already as low as the wall goes.)
+                ESP_LOGI(TAG, "Auto-retracting from %.1f° to min target %.1f°",
+                         (double)home_angle, (double)first_target);
+                wallter::control::set_command(wallter::CMD_RETRACT);
             } else {
-                // Already at or above minimum; just show current angle.
+                // Already at the starting position; just show current angle.
                 display.update_current_view(home_angle);
             }
         }
@@ -263,7 +377,7 @@ extern "C" void app_main(void) {
             if (cur_cmd == wallter::CMD_STOP) {
                 // Snap the displayed angle once when we enter STOP,
                 // then keep it frozen so it doesn't jitter while idle.
-                if (prev_cmd != wallter::CMD_STOP) {
+                if (kUpdateIdleAngle || prev_cmd != wallter::CMD_STOP) {
                     display.update_current_view(cur_angle);
                 }
             } else {
@@ -273,7 +387,7 @@ extern "C" void app_main(void) {
                     (int32_t)(cur_angle * 10.0f),
                     (int32_t)(start_angle * 10.0f),
                     (int32_t)(tgt_angle * 10.0f));
-                display.update_target_view(tgt_angle, pct);
+                display.update_target_view(tgt_angle, pct, cur_angle);
             }
             wallter::ble_ota::set_current_angle_deg(cur_angle);
             wallter::ble_ota::set_target_angle_deg(g_target_angles[g_target_idx]);
@@ -282,13 +396,17 @@ extern "C" void app_main(void) {
         }
         prev_cmd = cur_cmd;
         display.refresh();
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+        vTaskDelay(pdMS_TO_TICKS(20));
+#else
         vTaskDelay(pdMS_TO_TICKS(200));
+#endif
     }
 }
 
 // Extracted setup routine (Arduino-style)
 static void setup() {
-#if CONFIG_WALLTER_FACTORY_TEST
+#if CONFIG_WALLTER_FACTORY_TEST && !CONFIG_WALLTER_COMMISSIONING && !CONFIG_WALLTER_TRAVEL_LIMIT_25
     wallter::factory_test::run();
 #endif
     // Configure GPIO early so the boot-menu hold can be latched quickly.
@@ -322,6 +440,8 @@ static void setup() {
     ctx.max_extend_speed = g_cal_meta.max_extend_speed;
     ctx.max_retract_speed = g_cal_meta.max_retract_speed;
     ctx.min_speed = g_cal_meta.min_speed;
+    ctx.home_retracted = g_cal_meta.home_retracted;
+    ctx.ignore_motor_feedback = g_cal_meta.ignore_motor_feedback;
     wallter::control::init(ctx);
 
     // Reset counters and positions like Arduino setup().
@@ -363,22 +483,34 @@ static void setup() {
                 .max_extend_speed = g_cal_meta.max_extend_speed ? g_cal_meta.max_extend_speed : (uint8_t)MASTER_MAX,
                 .max_retract_speed = g_cal_meta.max_retract_speed ? g_cal_meta.max_retract_speed : (uint8_t)MASTER_MAX,
                 .min_speed = g_cal_meta.min_speed ? g_cal_meta.min_speed : (uint8_t)MINSPEED,
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+                .run_boot_self_test = std::nullopt,
+                .home_retracted = std::nullopt,  // homing is disabled in this profile
+                .ignore_motor_feedback = std::nullopt,
+                .home_on_startup = std::nullopt,
+#else
+                .run_boot_self_test = g_cal_meta.run_boot_self_test,
+                .home_retracted = g_cal_meta.home_retracted,
+                .ignore_motor_feedback = g_cal_meta.ignore_motor_feedback,
+                .home_on_startup = g_cal_meta.home_on_startup,
+#endif
             };
         },
         [](const wallter::ble_ota::Settings &s) -> bool {
-            // Validate angle bounds against the firmware's compile-time range so
-            // save_meta() will accept them. min may go down to 0 (the runtime
-            // target table will clamp it to a safe minimum); max must be >=
-            // ANGLE_STEP so there's at least one target. Reject the whole
-            // write atomically (don't mutate live state) if values are bad.
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+            if (s.run_boot_self_test.value_or(false)) return false;
+            if (s.ignore_motor_feedback.value_or(false)) return false;
+            if (s.home_on_startup.value_or(false)) return false;
+#endif
+            // Validate the complete range before saving or changing live settings.
             int min_d = (int)s.min_angle_deg;
             int max_d = (int)s.max_angle_deg;
-            if (min_d < 0 || min_d > HIGHEST_ANGLE ||
-                max_d < ANGLE_STEP || max_d > HIGHEST_ANGLE ||
+            if (min_d < kMinSettingAngle || min_d > HIGHEST_ANGLE ||
+                max_d < kMinTargetAngle || max_d > HIGHEST_ANGLE ||
                 (min_d % ANGLE_STEP) != 0 || (max_d % ANGLE_STEP) != 0 ||
                 min_d > max_d) {
-                ESP_LOGW("main", "BLE settings rejected: min=%d max=%d (range [0..%d] step %d)",
-                         min_d, max_d, HIGHEST_ANGLE, ANGLE_STEP);
+                ESP_LOGW("main", "BLE settings rejected: min=%d max=%d (range [%d..%d] step %d)",
+                         min_d, max_d, kMinSettingAngle, HIGHEST_ANGLE, ANGLE_STEP);
                 return false;
             }
 
@@ -389,18 +521,36 @@ static void setup() {
             proposed.max_extend_speed = s.max_extend_speed;
             proposed.max_retract_speed = s.max_retract_speed;
             proposed.min_speed = s.min_speed;
+            proposed.run_boot_self_test = s.run_boot_self_test.value_or(proposed.run_boot_self_test);
+            proposed.home_retracted = s.home_retracted.value_or(proposed.home_retracted);
+            proposed.ignore_motor_feedback = s.ignore_motor_feedback.value_or(proposed.ignore_motor_feedback);
+            proposed.home_on_startup = s.home_on_startup.value_or(proposed.home_on_startup);
 
             if (wallter::calibration::save_meta(proposed) != ESP_OK) {
                 return false;
             }
 
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+            if (proposed.min_angle_deg != g_cal_meta.min_angle_deg || proposed.max_angle_deg != g_cal_meta.max_angle_deg) {
+                g_pending_angle_range.store((uint32_t(proposed.max_angle_deg) << 8) | proposed.min_angle_deg);
+            }
+#endif
             g_cal_meta = proposed;
             wallter::accel::set_angle_offset((float)s.angle_offset_tenths * 0.1f);
             wallter::control::update_speeds(s.max_extend_speed, s.max_retract_speed, s.min_speed);
+            wallter::control::set_home_retracted(proposed.home_retracted);
+            wallter::control::set_ignore_motor_feedback(proposed.ignore_motor_feedback);
             return true;
         }
     );
+#if CONFIG_WALLTER_COMMISSIONING
+    wallter::ble_ota::set_version_string(VERSION_STRING " COMMISSIONING");
+    wallter::ble_ota::set_current_angle_deg(NAN);
+#elif CONFIG_WALLTER_TRAVEL_LIMIT_25
+    wallter::ble_ota::set_version_string(VERSION_STRING " FLOOR25");
+#else
     wallter::ble_ota::set_version_string(VERSION_STRING);
+#endif
 
     // Load custom BLE device name from NVS (defaults to "wallter").
     static char ble_name[32];

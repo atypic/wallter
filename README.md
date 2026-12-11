@@ -10,26 +10,30 @@ When Wallter powers on, the display shows the firmware version (e.g. `v2.0.0 ARC
 
 | Buttons held at power-on | Result |
 |---|---|
-| None | Normal boot: self-test → homing |
+| None | Normal boot: run the self-test if enabled, then level the actuators if **Level on start** is on |
 | **EXTEND only** | Enter boot menu |
-| **EXTEND + RETRACT** (both) | Skip self-test, go straight to homing |
+| **EXTEND + RETRACT** (both) | Skip self-test, go straight to startup (levelling only if **Level on start** is on) |
 
 ### Self-Test
 
-On a normal boot (no buttons held), the firmware runs an automatic self-test before homing:
+Enable **Run self-test on boot** in the Android app's Device Settings and tap **Save to device** to run the test automatically at power-on. It is off by default. If the self-test fails, hold both buttons at power-on to skip it for that boot. The boot menu can also run the test manually.
 
-1. **Phase 1** — The motors retract briefly, then extend for 1 second. The display shows `Self test 1 / Extending.`. Each motor must produce at least 80 encoder ticks to pass.
-2. **Phase 2** — The motors retract for 1 second. The display shows `Self test 2 / Retracting.`. Again, 80 ticks minimum per motor.
+1. **Phase 1** — The motors retract briefly, then extend for 1 second. The display shows `Self test 1 / Extending.`. Each motor must produce at least 40 encoder ticks in the extend direction.
+2. **Phase 2** — The motors retract for 1 second. The display shows `Self test 2 / Retracting.`. Each motor must produce at least 40 encoder ticks in the retract direction.
 
-If a motor fails, the display shows `SELF TEST FAILED` with the failing motor number and the device halts. This indicates a hardware problem (motor not connected, encoder fault, etc.). Power-cycle to retry.
+If a motor produces too few ticks in the expected direction, the display shows `SELF TEST FAILED` with the motor number and the device halts. The failure can come from insufficient movement or an encoder feedback problem. Power-cycle to retry.
 
-If the test passes: `Self test / PASSED` is shown briefly, then homing begins.
+If the test passes: `Self test / PASSED` is shown briefly, then startup continues.
 
-### Homing
+### Levelling the actuators
 
-After self-test (or after skipping it), the device homes by retracting until the motors stall (no encoder activity for 800 ms). The display shows `Homing... / Please wait`. Once homed, the encoder counters reset to zero and the device reads the current angle from the accelerometer.
+By default the device does **not** move at power-on: it does not level the actuators and does not go to the minimum angle. It starts stationary, shows the measured angle, and the first button press moves to the next target above (EXTEND) or below (RETRACT) where the wall actually is. Levelling (called homing in older versions) then happens only on demand — **Level actuators** under Maintenance in the app, or **Level actuators** in the boot menu. It squares the actuators up against an end stop, so do it occasionally to remove any drift between them. **Stop** in the app's Maintenance screen halts any motion.
 
-After homing, the device automatically extends to the configured minimum angle if needed, then enters normal operation.
+Turn on **Level actuators on startup** (app Device Settings, `Level on start` in the boot menu) to level at every power-on instead.
+
+The device levels by driving every motor toward one end of travel and watching the encoders: a motor whose encoder has produced no ticks for 800 ms is assumed to be at its stop and is switched off, and levelling is complete when all motors have stopped. The angle measurement is not used. (Only when **Ignore motor feedback** is on does levelling fall back to the angle: it runs until the angle has been steady within 0.5° for 5 seconds.) Which end is set by **Levelling direction** in the app's Device Settings (`Level direction` in the boot menu): **fully extended** (the default) or **fully retracted**. The display shows `Levelling... / Please wait`. Once levelled, the encoder counters reset to zero.
+
+After levelling, the device moves to its starting position, the configured minimum angle — retracting down to it after levelling at the extended end, or extending up to it after levelling at the retracted end — then enters normal operation.
 
 ### Normal Operation
 
@@ -38,7 +42,7 @@ In normal operation the display shows the current angle (e.g. `Current: 45.0°`)
 - **EXTEND** — Move to the next higher target angle (in 5° steps).
 - **RETRACT** — Move to the next lower target angle.
 
-While moving, the display shows the target angle and a progress bar: `Target: 50.0° / [######        ]`.
+While moving, the display shows the measured angle, the target angle and a progress bar: `Now 42.3 To 50.0 / [######        ]`.
 
 The motor speed ramps from MINSPEED up to the configured max speed. Extend and retract can have independent max speeds (configured via the app or boot menu).
 
@@ -60,8 +64,13 @@ Hold **EXTEND only** at power-on to enter the boot menu. The display shows a lis
 | **Jog mode** | Directly drive motors for testing. First select which motors (Both / M1 / M2), then hold EXTEND to run forward, RETRACT to run backward. Press both to re-select motors. |
 | **HAL test** | Run encoder feedback test. Each motor extends then retracts for 900 ms each. Reports tick counts and pass/fail per motor. Press any button to exit. |
 | **Reset cal** | Erase all calibration data from NVS (tick table, angle limits, offset, speeds). Resets to compile-time defaults on next boot. |
+| **Level on start** | Turn levelling at every power-on `On` or `Off` (default). RETRACT toggles, EXTEND saves. |
+| **Level actuators** | Leave the menu and level the actuators once, whatever **Level on start** is set to. |
+| **Level direction** | Choose which end of travel levelling drives to: `Extend` (default) or `Retract`. RETRACT toggles, EXTEND saves. |
+| **Boot self test** | Turn the automatic self-test at power-on `On` or `Off`. RETRACT toggles, EXTEND saves. |
+| **DANGER:no fdbk** | Turn motor (encoder) feedback off. With feedback off all motors get the same command, nothing keeps them level, and only the angle measurement stops a move. The display shows `DANGER!` while off is selected. RETRACT toggles, EXTEND saves. |
 
-After exiting a menu item, the device proceeds to homing and then normal operation.
+**Run self test** and **Level actuators** leave the menu and continue to normal operation; the other items return to the menu.
 
 ### Android App
 
@@ -89,6 +98,10 @@ When connected, the Device Settings section shows:
 | **Angle offset** | Accelerometer angle correction in degrees (e.g. `1.5` = +1.5°). |
 | **Max extend speed** | Maximum motor speed when extending. |
 | **Max retract speed** | Maximum motor speed when retracting. |
+| **Run self-test on boot** | Runs the automatic motor self-test at the next power-on or reboot. Available on firmware that supports this setting. |
+| **Level actuators on startup** | Level the actuators at every power-on. Off by default: the wall starts where it is, without moving, and levels only on demand. Applies on next boot. Available on firmware that supports this setting. |
+| **Levelling direction** | Which end of travel levelling drives to: **Fully extended** (default) or **Fully retracted**. Applies from the next levelling. Available on firmware that supports this setting. |
+| **DANGER: Ignore motor feedback** | Drives all motors with the same command and ignores the encoders, so nothing keeps the motors level; only the angle measurement stops a move. The automatic boot self-test is skipped while this is on. For use only when the encoders are faulty and the wall can be watched. Off by default. |
 
 Tap **Save to device** to write all settings. Tap **Refresh** to re-read from the device.
 
@@ -104,7 +117,7 @@ Tap **Save to device** to write all settings. Tap **Refresh** to re-read from th
 
 | Symptom | Cause / Fix |
 |---|---|
-| `SELF TEST FAILED` on boot | Motor or encoder wiring issue. Check connections and power-cycle. Hold both buttons to skip the test temporarily. |
+| `SELF TEST FAILED` on boot | Too few encoder ticks in the expected direction. Check motor movement and encoder connections. Hold both buttons to skip the test for one boot. |
 | `PANIC: M0 NO OUT` | Motor 0 did not produce encoder ticks when expected. Check motor/encoder wiring. |
 | Device won't connect via BLE | Ensure Bluetooth is enabled and permissions are granted. Try toggling Bluetooth off/on. If the device was OTA'd, the Android BLE cache may be stale — disconnect and reconnect. |
 | Settings not showing in app | Wait a few seconds after connecting. Tap **Refresh** if still empty. |
@@ -116,6 +129,10 @@ Tap **Save to device** to write all settings. Tap **Refresh** to re-read from th
 ## Build & Flash
 
 This is an ESP-IDF (v5.5.1) project.
+
+For a controller being fitted to a different wall, build with `CONFIG_WALLTER_COMMISSIONING=y` and keep the actuators disconnected. The LCD and BLE report the mounted angle while motor output stays at zero and startup skips homing. Compare the reported angle against an independent inclinometer in the intended mounting orientation before configuring the operating limits.
+
+Build with `CONFIG_WALLTER_TRAVEL_LIMIT_25=y` for an installation that must stay at or above 25°. The unit starts stationary, accepts normal targets from 30° upward, and inhibits both motors at a measured 27° or lower or when the angle sample is invalid. Homing, jog, and motor self-tests are unavailable in this build. The mounted reading must decrease on retraction. Verify that the independent retract cutoff and the actual stopping distance keep the wall at or above 25° before operating it.
 
 ```bash
 idf.py set-target esp32s3
@@ -285,7 +302,7 @@ Write a 1-byte bitmask representing one or more button-like events:
 - `0x01` = Extend (angle up)
 - `0x02` = Retract (angle down)
 - `0x04` = Stop
-- `0x08` = Home
+- `0x08` = Level actuators (home)
 
 Notes:
 - Events are latched until the main loop consumes them.

@@ -20,6 +20,11 @@ enum BootMenuChoice {
     MENU_TEST_ACCEL = 7,
     MENU_CAL_ACCEL = 8,
     MENU_SET_SPEED = 9,
+    MENU_SET_HOME = 10,
+    MENU_SET_BOOT_TEST = 11,
+    MENU_SET_MOTOR_FEEDBACK = 12,
+    MENU_SET_HOME_ON_START = 13,
+    MENU_HOME_NOW = 14,
 };
 
 struct Services {
@@ -62,5 +67,9 @@ void run_jog_mode(Services &svc);
 void run_test_accel_mode(Services &svc);
 void run_cal_accel_mode(Services &svc);
 void run_set_speed_mode(Services &svc);
+void run_set_home_position_mode(Services &svc);
+void run_set_boot_self_test_mode(Services &svc);
+void run_set_motor_feedback_mode(Services &svc);
+void run_set_home_on_startup_mode(Services &svc);
 
 } // namespace wallter::modes

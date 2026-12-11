@@ -83,8 +83,13 @@ struct CalMetaBlobV1 {
     uint8_t max_extend_speed;     // 0 = compile-time default
     uint8_t max_retract_speed;    // 0 = compile-time default
     uint8_t min_speed;            // 0 = compile-time default
-    uint8_t reserved[2];
+    uint8_t run_boot_self_test;   // Previously a zeroed reserved byte
+    uint8_t flags;                // Previously a zeroed reserved byte; see kMetaFlag*
 };
+
+static constexpr uint8_t kMetaFlagHomeRetracted       = 0x01;  // clear = home is fully extended
+static constexpr uint8_t kMetaFlagIgnoreMotorFeedback = 0x02;
+static constexpr uint8_t kMetaFlagHomeOnStartup       = 0x04;  // clear = no homing at boot
 
 static bool is_valid_angle_setting(int angle_deg) {
     // User may configure any step-aligned angle in [0..HIGHEST_ANGLE].
@@ -295,6 +300,10 @@ bool load_meta_or_default(CalMeta &out) {
     out.max_extend_speed = 0;   // 0 = use MASTER_MAX
     out.max_retract_speed = 0;
     out.min_speed = 0;           // 0 = use MINSPEED
+    out.run_boot_self_test = false;
+    out.home_retracted = false;  // home is fully extended unless configured otherwise
+    out.ignore_motor_feedback = false;
+    out.home_on_startup = false;
 
     nvs_handle_t handle;
     esp_err_t err = nvs_open(kNvsNamespace, NVS_READONLY, &handle);
@@ -331,9 +340,16 @@ bool load_meta_or_default(CalMeta &out) {
     out.max_extend_speed = blob.max_extend_speed;    // 0 = compile-time default
     out.max_retract_speed = blob.max_retract_speed;
     out.min_speed = blob.min_speed;
-    ESP_LOGI(TAG, "Calibration meta loaded: min=%u max=%u offset=%d tenths ext_spd=%u ret_spd=%u min_spd=%u",
+    out.run_boot_self_test = blob.run_boot_self_test == 1;
+    out.home_retracted = (blob.flags & kMetaFlagHomeRetracted) != 0;
+    out.ignore_motor_feedback = (blob.flags & kMetaFlagIgnoreMotorFeedback) != 0;
+    out.home_on_startup = (blob.flags & kMetaFlagHomeOnStartup) != 0;
+    ESP_LOGI(TAG, "Calibration meta loaded: min=%u max=%u offset=%d tenths ext_spd=%u ret_spd=%u min_spd=%u home=%s (%s) motor_feedback=%s",
              (unsigned)out.min_angle_deg, (unsigned)out.max_angle_deg, (int)out.angle_offset_tenths,
-             (unsigned)out.max_extend_speed, (unsigned)out.max_retract_speed, (unsigned)out.min_speed);
+             (unsigned)out.max_extend_speed, (unsigned)out.max_retract_speed, (unsigned)out.min_speed,
+             out.home_retracted ? "retracted" : "extended",
+             out.home_on_startup ? "on startup" : "on demand",
+             out.ignore_motor_feedback ? "IGNORED" : "used");
     return true;
 }
 
@@ -353,6 +369,10 @@ esp_err_t save_meta(const CalMeta &meta) {
     blob.max_extend_speed = meta.max_extend_speed;
     blob.max_retract_speed = meta.max_retract_speed;
     blob.min_speed = meta.min_speed;
+    blob.run_boot_self_test = meta.run_boot_self_test ? 1 : 0;
+    blob.flags = (uint8_t)((meta.home_retracted ? kMetaFlagHomeRetracted : 0) |
+                           (meta.ignore_motor_feedback ? kMetaFlagIgnoreMotorFeedback : 0) |
+                           (meta.home_on_startup ? kMetaFlagHomeOnStartup : 0));
 
     nvs_handle_t handle;
     esp_err_t err = nvs_open(kNvsNamespace, NVS_READWRITE, &handle);

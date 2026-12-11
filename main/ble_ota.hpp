@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <optional>
 
 namespace wallter::ble_ota {
 
@@ -27,7 +28,7 @@ void set_target_angle_deg(float target_deg);
 // Intended to be called from the main loop thread.
 ButtonEvents poll_button_events();
 
-// Calibration settings payload: min_angle_deg, max_angle_deg, angle_offset_tenths.
+// Device settings. A legacy (shorter) write leaves the trailing optional fields unset.
 struct Settings {
     uint8_t min_angle_deg;
     uint8_t max_angle_deg;
@@ -35,6 +36,10 @@ struct Settings {
     uint8_t max_extend_speed;
     uint8_t max_retract_speed;
     uint8_t min_speed;
+    std::optional<bool> run_boot_self_test;
+    std::optional<bool> home_retracted;  // false = home is fully extended
+    std::optional<bool> ignore_motor_feedback;  // DANGER: drive without encoder sync
+    std::optional<bool> home_on_startup;  // false = start stationary, home only on demand
 };
 
 // Callbacks for reading/writing calibration settings over BLE.

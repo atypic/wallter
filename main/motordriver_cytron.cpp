@@ -3,6 +3,7 @@
 #include "esp_log.h"
 #include "esp_attr.h"
 #include "esp_timer.h"
+#include "sdkconfig.h"
 
 static const char *TAG = "MotorDriver";
 
@@ -33,6 +34,9 @@ void MotorDriver::init() {
 }
 
 void MotorDriver::setSpeed(int32_t speed) {
+#if CONFIG_WALLTER_COMMISSIONING
+    speed = 0;
+#endif
     int32_t s = speed;
     if (s > 255) s = 255;
     if (s < -255) s = -255;

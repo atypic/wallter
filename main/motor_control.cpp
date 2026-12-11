@@ -8,6 +8,7 @@
 #include "motordriver.hpp"
 #include "buttons.hpp"
 #include "inputs.hpp"
+#include "travel_limit.hpp"
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -26,6 +27,9 @@ static const char *TAG = "motor_ctl";
 static Context g_ctx;
 
 static int g_current_cmd = wallter::CMD_STOP;
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+static bool g_angle_sample_valid = false;
+#endif
 static bool g_accel_phase = false;
 static uint64_t g_delta_acc_ms = 0;
 
@@ -45,7 +49,11 @@ static int32_t g_last_steps_out[NUM_MOTORS] = {0};
 // so the near-instant actuators don't get harsh step commands.
 static constexpr int32_t kSyncGain          = 4;   // PWM reduction per tick of lead
 static constexpr int32_t kSyncDeadbandTicks = 4;   // ignore small mismatches
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+static constexpr int32_t kSlewPerIter       = 1;   // PWM change per 20 ms loop
+#else
 static constexpr int32_t kSlewPerIter       = 12;  // max |PWM| change per iteration
+#endif
 static int32_t g_applied_speed[NUM_MOTORS]  = {0}; // last commanded signed speed
 
 
@@ -55,17 +63,30 @@ static bool g_master_moved_since_cmd = false;
 static uint32_t g_master_last_si = 0;
 static uint32_t g_master_last_so = 0;
 
-// Homing completion tracking (angle-based).
-// Drive retract until the accelerometer angle has been stable (within
+// Homing completion tracking.
+// Normally encoder-based: each motor is driven toward the configured home end
+// until its encoder has produced no ticks for kHomeStallMs, then that motor is
+// stopped; homing is complete when every motor has stalled. The angle is not
+// consulted. Only when motor feedback is ignored (DANGER setting) does homing
+// fall back to the angle: drive until it has been stable (within
 // kHomeAngleStableDeg) for kHomeStableMs. A small minimum runtime prevents
-// instant completion before the motor has a chance to start moving.
+// instant completion before the motors have had a chance to start moving.
 static uint64_t g_home_start_ms = 0;
 static uint64_t g_home_stable_since_ms = 0;
 static float    g_home_stable_anchor_deg = 0.0f;
+static bool     g_homing_retracts = false;  // direction latched when homing starts
+static bool     g_home_by_encoders = true;  // completion method latched when homing starts
+static bool     g_home_motor_done[NUM_MOTORS] = {false};
+
+// Set after a start without homing: the next move from standstill chooses its
+// target from the measured angle. A target this close counts as already reached.
+static bool g_pick_target_from_angle = false;
+static constexpr float kAtTargetToleranceDeg = 1.0f;
 
 static constexpr uint32_t kHomeMinRuntimeMs   = 500;     // ignore the first 0.5 s
 static constexpr uint32_t kHomeStableMs       = 5000;    // 5 s of "no movement"
 static constexpr float    kHomeAngleStableDeg = 0.5f;    // tolerance window (°)
+static constexpr uint32_t kHomeStallMs        = 800;     // no encoder ticks for this long = at the stop
 
 // Approach taper: within kApproachWindowDeg of the target, scale speed linearly
 // from the configured max down to kCreepSpeed so the platform creeps onto the
@@ -91,6 +112,10 @@ static inline bool throttle(uint64_t &last_ms, uint32_t period_ms) {
 }
 
 static void reset_home_tracking() {
+    // Latch the direction for this homing run so a settings change cannot reverse it mid-run.
+    g_homing_retracts = g_ctx.home_retracted;
+    g_home_by_encoders = !g_ctx.ignore_motor_feedback;
+    for (int m = 0; m < NUM_MOTORS; ++m) g_home_motor_done[m] = false;
     uint64_t n = now_ms();
     g_home_start_ms = n;
     g_home_stable_since_ms = n;
@@ -221,6 +246,15 @@ float progress_start_angle_deg() {
 }
 
 void set_command(int cmd) {
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+    if (cmd == wallter::CMD_HOME) return;
+    if (cmd == wallter::CMD_STOP) {
+        for (int m = 0; m < g_ctx.num_motors; ++m) {
+            g_ctx.motors[m].setSpeed(0);
+            g_applied_speed[m] = 0;
+        }
+    }
+#endif
     if (g_current_cmd == cmd) {
         return;
     }
@@ -232,6 +266,8 @@ void set_command(int cmd) {
 
     if (cmd == wallter::CMD_HOME) {
         reset_home_tracking();
+        // Homing ends at a known target, so the index is meaningful again.
+        g_pick_target_from_angle = false;
         // Force homing view while homing.
         g_ctx.display->update_homing_view();
         g_ctx.display->set_view(LCD_HOMING_VIEW);
@@ -280,7 +316,8 @@ static int32_t get_master_motor_speed() {
     // v2.0.7: direct-drive. Use the configured max speed verbatim — no
     // acceleration ramp, no follower headroom subtraction.
     uint32_t max_speed = (uint32_t)MAXSPEED;
-    if (g_current_cmd == wallter::CMD_EXTEND) {
+    const bool homing_out = (g_current_cmd == wallter::CMD_HOME) && !g_homing_retracts;
+    if (g_current_cmd == wallter::CMD_EXTEND || homing_out) {
         if (g_ctx.max_extend_speed > 0) max_speed = (uint32_t)g_ctx.max_extend_speed;
     } else if (g_current_cmd == wallter::CMD_RETRACT || g_current_cmd == wallter::CMD_HOME) {
         if (g_ctx.max_retract_speed > 0) max_speed = (uint32_t)g_ctx.max_retract_speed;
@@ -290,28 +327,58 @@ static int32_t get_master_motor_speed() {
     uint32_t return_speed = (g_current_cmd == wallter::CMD_STOP) ? 0U : max_speed;
 
     bool target_reached = false;
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+    float current_deg = wallter::accel::last_sample().calibrated_deg;
+#else
     float current_deg = wallter::accel::read_angle_deg();
+#endif
 
     if (g_current_cmd == wallter::CMD_HOME) {
         uint64_t n = now_ms();
 
-        // Angle-based completion: keep retracting until the accelerometer
-        // angle has stayed within +/- kHomeAngleStableDeg of an anchor for
-        // kHomeStableMs. The anchor is re-armed any time the angle drifts
-        // outside the window. A small minimum runtime prevents finishing
-        // before motion has had a chance to begin.
-        float fabs_diff = current_deg - g_home_stable_anchor_deg;
-        if (fabs_diff < 0.0f) fabs_diff = -fabs_diff;
-        if (fabs_diff > kHomeAngleStableDeg) {
-            g_home_stable_anchor_deg = current_deg;
-            g_home_stable_since_ms = n;
+        bool home_complete = false;
+        if (g_home_by_encoders) {
+            // Encoder-based completion: a motor whose encoder has been silent
+            // for kHomeStallMs is assumed to be at its stop. iterate() cuts
+            // the drive to each motor as it finishes.
+            bool all_done = true;
+            const bool armed = (n - g_home_start_ms) >= (uint64_t)kHomeMinRuntimeMs;
+            for (int m = 0; m < g_ctx.num_motors; ++m) {
+                if (armed && !g_home_motor_done[m] &&
+                    g_ctx.motors[m].getIdleDurationMs() >= kHomeStallMs) {
+                    g_home_motor_done[m] = true;
+                    ESP_LOGI(TAG, "Homing: motor %d stopped moving after %llu ms; assuming it is home",
+                             m, (unsigned long long)(n - g_home_start_ms));
+                }
+                all_done = all_done && g_home_motor_done[m];
+            }
+            if (all_done) {
+                ESP_LOGI(TAG, "Home complete (fully %s) by encoder stall after %llu ms, angle=%.2f",
+                         g_homing_retracts ? "retracted" : "extended",
+                         (unsigned long long)(n - g_home_start_ms), (double)current_deg);
+                home_complete = true;
+            }
+        } else {
+            // Angle-based completion (motor feedback ignored): keep driving until
+            // the accelerometer angle has stayed within +/- kHomeAngleStableDeg of
+            // an anchor for kHomeStableMs. The anchor is re-armed any time the
+            // angle drifts outside the window.
+            float fabs_diff = current_deg - g_home_stable_anchor_deg;
+            if (fabs_diff < 0.0f) fabs_diff = -fabs_diff;
+            if (fabs_diff > kHomeAngleStableDeg) {
+                g_home_stable_anchor_deg = current_deg;
+                g_home_stable_since_ms = n;
+            }
+            if ((n - g_home_start_ms) >= (uint64_t)kHomeMinRuntimeMs &&
+                (n - g_home_stable_since_ms) >= (uint64_t)kHomeStableMs) {
+                ESP_LOGI(TAG, "Home complete (fully %s) by angle stability: angle=%.2f anchor=%.2f stable_for=%llu ms",
+                         g_homing_retracts ? "retracted" : "extended", (double)current_deg, (double)g_home_stable_anchor_deg,
+                         (unsigned long long)(n - g_home_stable_since_ms));
+                home_complete = true;
+            }
         }
 
-        if ((n - g_home_start_ms) >= (uint64_t)kHomeMinRuntimeMs &&
-            (n - g_home_stable_since_ms) >= (uint64_t)kHomeStableMs) {
-            ESP_LOGI(TAG, "Home complete by angle stability: angle=%.2f anchor=%.2f stable_for=%llu ms",
-                     (double)current_deg, (double)g_home_stable_anchor_deg,
-                     (unsigned long long)(n - g_home_stable_since_ms));
+        if (home_complete) {
             reset_tick_counters(0, true);
             reset_motor_positions();
             g_ctx.display->set_next_view(LCD_TARGET_VIEW);
@@ -353,15 +420,26 @@ static int32_t get_master_motor_speed() {
         return -(int32_t)return_speed;
     }
     if (g_current_cmd == wallter::CMD_HOME) {
-        // Homing always retracts to the hard-stop.
-        return -(int32_t)return_speed;
+        // Homing drives into the configured end stop.
+        return g_homing_retracts ? -(int32_t)return_speed : (int32_t)return_speed;
     }
     return (int32_t)return_speed;
 }
 
 void iterate() {
     // Update accelerometer filter once per iteration before any angle reads.
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+    g_angle_sample_valid = wallter::accel::update();
+    auto sample = wallter::accel::last_sample();
+    if (g_current_cmd != wallter::CMD_STOP &&
+        (!g_angle_sample_valid || !wallter::travel_limit::allows_motion(sample.sensor_deg, sample.calibrated_deg))) {
+        set_command(wallter::CMD_STOP);
+        ESP_LOGW(TAG, "Motion stopped by angle limit: valid=%d sensor=%.2f calibrated=%.2f",
+                 (int)g_angle_sample_valid, (double)sample.sensor_deg, (double)sample.calibrated_deg);
+    }
+#else
     wallter::accel::update();
+#endif
 
     // Pull PCNT hardware counts into MotorDriver step/position counters.
     wallter::inputs::poll_encoder_counts();
@@ -393,11 +471,13 @@ void iterate() {
     const int32_t cap = (master_speed < 0) ? -master_speed : master_speed;
     const bool reverse = (dir < 0);
 
-    // Homing drives straight into the hard stop; sync would stall it.
+    // Homing drives straight into the hard stop; sync would stall it. With
+    // encoder-based homing each motor is cut as soon as it has stalled.
     if (g_current_cmd == wallter::CMD_HOME) {
         for (int m = 0; m < g_ctx.num_motors; ++m) {
-            g_ctx.motors[m].setSpeed(master_speed);
-            g_applied_speed[m] = master_speed;
+            int32_t spd = (g_home_by_encoders && g_home_motor_done[m]) ? 0 : master_speed;
+            g_ctx.motors[m].setSpeed(spd);
+            g_applied_speed[m] = spd;
         }
         return;
     }
@@ -420,6 +500,13 @@ void iterate() {
         g_ctx.motors[m].setSpeed(next);
         g_applied_speed[m] = next;
     };
+
+    // DANGER mode: encoder feedback is ignored, so there is no level-keeping.
+    // All motors get the same slew-limited command; only the angle stops the move.
+    if (g_ctx.ignore_motor_feedback) {
+        for (int m = 0; m < g_ctx.num_motors; ++m) apply(m, cap);
+        return;
+    }
 
     const int32_t master_prog = progress(g_ctx.master_motor_index);
 
@@ -613,14 +700,48 @@ void handle_buttons(bool extend_event, bool retract_event) {
         return;
     }
 
-    int new_idx = compute_next_target_index(extend_event,
-                                            retract_event,
-                                            (int)*g_ctx.target_idx,
-                                            g_ctx.max_angles,
-                                            g_ctx.min_target_idx,
-                                            g_ctx.max_target_idx);
-    if (new_idx == (int)*g_ctx.target_idx) {
-        return;
+    int new_idx;
+    float current_deg = wallter::accel::read_angle_deg();
+#if CONFIG_WALLTER_TRAVEL_LIMIT_25
+    if (extend_event == retract_event || !g_angle_sample_valid) return;
+    auto sample = wallter::accel::last_sample();
+    if (!wallter::travel_limit::allows_motion(sample.sensor_deg, sample.calibrated_deg)) return;
+    current_deg = sample.calibrated_deg;
+
+    if (g_current_cmd == wallter::CMD_STOP) {
+        // Select from the measured angle on the first move, without a homing reference.
+        int step = extend_event ? 1 : -1;
+        new_idx = extend_event ? g_ctx.min_target_idx : g_ctx.max_target_idx;
+        while (new_idx >= g_ctx.min_target_idx && new_idx <= g_ctx.max_target_idx &&
+               step * (g_ctx.target_angles[new_idx] - current_deg) <= 0.1f) {
+            new_idx += step;
+        }
+        if (new_idx < g_ctx.min_target_idx || new_idx > g_ctx.max_target_idx) return;
+    } else
+#endif
+    if (g_pick_target_from_angle && g_current_cmd == wallter::CMD_STOP) {
+        // First move after a start without homing: go to the first target
+        // above (extend) or below (retract) where the wall actually is.
+        if (extend_event == retract_event) return;
+        int step = extend_event ? 1 : -1;
+        new_idx = extend_event ? g_ctx.min_target_idx : g_ctx.max_target_idx;
+        while (new_idx >= g_ctx.min_target_idx && new_idx <= g_ctx.max_target_idx &&
+               (float)step * (g_ctx.target_angles[new_idx] - current_deg) <= kAtTargetToleranceDeg) {
+            new_idx += step;
+        }
+        if (new_idx < g_ctx.min_target_idx || new_idx > g_ctx.max_target_idx) {
+            ESP_LOGW(TAG, "No target %s %.1f°; ignoring.", extend_event ? "above" : "below", (double)current_deg);
+            return;
+        }
+        g_pick_target_from_angle = false;
+    } else {
+        new_idx = compute_next_target_index(extend_event,
+                                             retract_event,
+                                             (int)*g_ctx.target_idx,
+                                             g_ctx.max_angles,
+                                             g_ctx.min_target_idx,
+                                             g_ctx.max_target_idx);
+        if (new_idx == (int)*g_ctx.target_idx) return;
     }
     if (new_idx < 0 || new_idx >= g_ctx.max_angles) {
         ESP_LOGW(TAG, "Out of range; ignoring.");
@@ -628,7 +749,6 @@ void handle_buttons(bool extend_event, bool retract_event) {
     }
 
     float new_target_deg = g_ctx.target_angles[new_idx];
-    float current_deg = wallter::accel::read_angle_deg();
     // Scale to fixed-point integers so decide_command_for_target can compare them.
     int32_t pos_x10 = (int32_t)(current_deg * 10.0f);
     uint32_t tgt_x10 = (uint32_t)(new_target_deg * 10.0f);
@@ -640,12 +760,14 @@ void handle_buttons(bool extend_event, bool retract_event) {
     // the new target, even when the direction (command) is unchanged.
     g_progress_start_angle_deg = current_deg;
     g_progress_start_ticks = g_ctx.motors[g_ctx.master_motor_index].getPosition();
+    // A 0° target is reached by homing only when home is the retracted end;
+    // otherwise homing would drive away from it.
     int decided = decide_command_for_target(pos_x10,
                                            tgt_x10,
                                            wallter::CMD_STOP,
                                            wallter::CMD_EXTEND,
                                            wallter::CMD_RETRACT,
-                                           wallter::CMD_HOME);
+                                           g_ctx.home_retracted ? wallter::CMD_HOME : wallter::CMD_RETRACT);
     set_command(decided);
     g_ctx.display->trigger_refresh();
 }
@@ -664,6 +786,27 @@ void update_limits(int min_target_idx, int max_target_idx) {
 
     if ((int)*g_ctx.target_idx < g_ctx.min_target_idx) *g_ctx.target_idx = (uint32_t)g_ctx.min_target_idx;
     if ((int)*g_ctx.target_idx > g_ctx.max_target_idx) *g_ctx.target_idx = (uint32_t)g_ctx.max_target_idx;
+}
+
+void set_home_retracted(bool retracted) {
+    // May be called from the BLE task. Only the stored preference changes here;
+    // a homing run already in progress keeps the direction it latched at start.
+    g_ctx.home_retracted = retracted;
+}
+
+void select_next_target_from_angle() {
+    g_pick_target_from_angle = true;
+}
+
+void set_ignore_motor_feedback(bool ignore) {
+    if (g_ctx.ignore_motor_feedback != ignore) {
+        ESP_LOGW(TAG, "Motor feedback %s", ignore ? "IGNORED: motors are not synchronised" : "in use");
+    }
+    g_ctx.ignore_motor_feedback = ignore;
+}
+
+bool homing_retracts() {
+    return g_homing_retracts;
 }
 
 void update_speeds(uint8_t extend_speed, uint8_t retract_speed, uint8_t min_spd) {

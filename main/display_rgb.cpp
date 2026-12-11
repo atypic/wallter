@@ -155,9 +155,14 @@ void Display::update_current_view(float cur_angle) {
   next_view = LCD_CURRENT_VIEW;
 }
 
-void Display::update_target_view(float target_angle, uint8_t percent) {
-  // Top row: target angle, formatted similar to Arduino version
-  snprintf(view_buffers[LCD_TARGET_VIEW][0], 17, "Target:  %.1f", target_angle);
+void Display::update_target_view(float target_angle, uint8_t percent, float current_angle) {
+  // Top row: measured angle and target, e.g. "Now 67.9 To 15.0" (16 columns).
+  // Without a current angle, fall back to the target alone.
+  if (current_angle != current_angle) {
+    snprintf(view_buffers[LCD_TARGET_VIEW][0], 17, "Target:  %.1f", target_angle);
+  } else {
+    snprintf(view_buffers[LCD_TARGET_VIEW][0], 17, "Now%5.1f To%5.1f", current_angle, target_angle);
+  }
   // Bottom row: progress bar [########------] width 16 (brackets + 14 cells)
   const int innerWidth = 14;
   uint8_t clamped = percent > 100 ? 100 : percent;
@@ -176,7 +181,7 @@ void Display::update_target_view(float target_angle, uint8_t percent) {
 }
 
 void Display::update_homing_view() {
-  snprintf(view_buffers[LCD_HOMING_VIEW][0], 17, "%.*s", 16, "Homing...");
+  snprintf(view_buffers[LCD_HOMING_VIEW][0], 17, "%.*s", 16, "Levelling...");
   snprintf(view_buffers[LCD_HOMING_VIEW][1], 17, "%.*s", 16, "Please wait");
   next_view = LCD_HOMING_VIEW;
 }

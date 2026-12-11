@@ -214,6 +214,28 @@ class MainViewModel : ViewModel() {
         }
     }
 
+    /** Stops any motion immediately. */
+    fun sendStop() = sendPlainButton(WallterUuids.BTN_STOP)
+
+    /** Drives all actuators to the configured end stop to level them, then to the minimum angle. */
+    fun sendLevelActuators() = sendPlainButton(WallterUuids.BTN_HOME)
+
+    private fun sendPlainButton(mask: Byte) {
+        val c = client ?: return
+        viewModelScope.launch {
+            try {
+                lastError.value = null
+                if (!isConnected.value) {
+                    lastError.value = "Not connected"
+                    return@launch
+                }
+                c.sendButtons(mask)
+            } catch (t: Throwable) {
+                lastError.value = t.message ?: t.toString()
+            }
+        }
+    }
+
     // Sends a step command and confirms acceptance by watching for the device's
     // target angle to change. The device changes its target the moment a step is
     // accepted, so this is reliable and immediate; the measured angle catches up
@@ -380,29 +402,19 @@ class MainViewModel : ViewModel() {
         }
     }
 
-    fun saveDeviceSettings(minAngle: Int, maxAngle: Int, offsetTenths: Int,
-                           maxExtendSpeed: Int, maxRetractSpeed: Int, minSpeed: Int) {
+    fun saveDeviceSettings(settings: WallterBleClient.DeviceSettings) {
         val c = client
         if (c == null) {
             android.util.Log.e("MainViewModel", "saveDeviceSettings: client is null!")
             settingsSaveResult.value = "Error: not connected"
             return
         }
-        android.util.Log.i("MainViewModel", "saveDeviceSettings: min=$minAngle max=$maxAngle ofs=$offsetTenths ext=$maxExtendSpeed ret=$maxRetractSpeed minSpd=$minSpeed")
         viewModelScope.launch {
             try {
                 lastError.value = null
-                val s = WallterBleClient.DeviceSettings(
-                    minAngleDeg = minAngle,
-                    maxAngleDeg = maxAngle,
-                    angleOffsetTenths = offsetTenths,
-                    maxExtendSpeed = maxExtendSpeed,
-                    maxRetractSpeed = maxRetractSpeed,
-                    minSpeed = minSpeed,
-                )
-                c.writeSettings(s)
+                c.writeSettings(settings)
                 android.util.Log.i("MainViewModel", "writeSettings succeeded")
-                deviceSettings.value = s
+                deviceSettings.value = settings
                 settingsSaveResult.value = "Settings saved"
             } catch (t: Throwable) {
                 android.util.Log.e("MainViewModel", "writeSettings failed", t)

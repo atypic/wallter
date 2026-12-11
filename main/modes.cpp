@@ -30,7 +30,9 @@ BootMenuChoice run_boot_menu(Services &svc) {
     bool prev_extend = false;
     bool prev_retract = false;
 
-    static const char *items[] = {"Set max angle", "Set min angle", "Angle offset", "Run self test", "Jog mode", "HAL test", "Reset cal", "Test accel", "Cal accel", "Set speed"};
+    static const char *items[] = {"Set max angle", "Set min angle", "Angle offset", "Run self test", "Jog mode", "HAL test", "Reset cal", "Test accel", "Cal accel", "Set speed",
+                                  "Level direction", "Boot self test", "DANGER:no fdbk",
+                                  "Level on start", "Level actuators"};
     static constexpr int kNumItems = (int)(sizeof(items) / sizeof(items[0]));
 
     svc.display->set_refresh_rate(0.2f);
@@ -79,7 +81,12 @@ BootMenuChoice run_boot_menu(Services &svc) {
             if (sel == 6) return MENU_RESET_CAL;
             if (sel == 7) return MENU_TEST_ACCEL;
             if (sel == 8) return MENU_CAL_ACCEL;
-            return MENU_SET_SPEED;
+            if (sel == 9) return MENU_SET_SPEED;
+            if (sel == 10) return MENU_SET_HOME;
+            if (sel == 11) return MENU_SET_BOOT_TEST;
+            if (sel == 12) return MENU_SET_MOTOR_FEEDBACK;
+            if (sel == 13) return MENU_SET_HOME_ON_START;
+            return MENU_HOME_NOW;
         }
 
         prev_extend = extend;
@@ -118,10 +125,9 @@ void run_set_max_angle_mode(Services &svc) {
     }
 
     // Snap the stored max angle to the nearest valid step; default to HIGHEST_ANGLE.
-    // Valid values are any ANGLE_STEP multiple in [LOWEST_ANGLE, HIGHEST_ANGLE]
-    // and must remain >= the current min angle so save_meta() will accept it.
+    // Use the same minimum target as the angle table and BLE settings.
     int cur_min_locked = (int)svc.cal_meta->min_angle_deg;
-    if (cur_min_locked < LOWEST_ANGLE) cur_min_locked = LOWEST_ANGLE;
+    if (cur_min_locked < ANGLE_STEP) cur_min_locked = ANGLE_STEP;
     int cur_max = (int)svc.cal_meta->max_angle_deg;
     if (cur_max < cur_min_locked || cur_max > HIGHEST_ANGLE || (cur_max % ANGLE_STEP) != 0) {
         cur_max = DEFAULT_CAL_MAX_ANGLE;
@@ -342,6 +348,19 @@ void run_set_angle_offset_mode(Services &svc) {
     }
 }
 
+static void wait_with_encoder_poll(uint32_t duration_ms) {
+    // Motor diagnostics bypass the control loop that normally polls PCNT.
+    const TickType_t poll_ticks = pdMS_TO_TICKS(25) > 0 ? pdMS_TO_TICKS(25) : 1;
+    TickType_t remaining = pdMS_TO_TICKS(duration_ms);
+    TickType_t wake_time = xTaskGetTickCount();
+    while (remaining > 0) {
+        TickType_t delay = remaining > poll_ticks ? poll_ticks : remaining;
+        xTaskDelayUntil(&wake_time, delay);
+        wallter::inputs::poll_encoder_counts();
+        remaining -= delay;
+    }
+}
+
 void run_self_test_sequence(Services &svc) {
     const int test_speed = MINSPEED;
     const int test_time  = 1000;
@@ -349,19 +368,6 @@ void run_self_test_sequence(Services &svc) {
     static constexpr uint32_t kSelfTestExpectedTicks = 100U;
     static constexpr uint32_t kSelfTestAllowedMargin = 60U;
     static constexpr uint32_t kSelfTestMinTicks = kSelfTestExpectedTicks - kSelfTestAllowedMargin;
-
-    auto wait_with_encoder_poll = [&](uint32_t total_ms) {
-        // Self-test drives motors directly (no control loop), so we must poll PCNT
-        // to transfer encoder counts into MotorDriver counters.
-        static constexpr uint32_t kChunkMs = 25;
-        uint32_t remaining = total_ms;
-        while (remaining > 0) {
-            uint32_t d = (remaining > kChunkMs) ? kChunkMs : remaining;
-            vTaskDelay(pdMS_TO_TICKS(d));
-            wallter::inputs::poll_encoder_counts();
-            remaining -= d;
-        }
-    };
 
     ESP_LOGI(TAG, "Self-test started.");
     ESP_LOGI(TAG, "Init pos=[%ld %ld] si=[%lu %lu] so=[%lu %lu]",
@@ -547,9 +553,9 @@ void run_hal_feedback_test(Services &svc) {
 
         svc.display->print("HAL test", (m == 0) ? "M0 EXTEND" : (m == 1) ? "M1 EXTEND" : "EXTEND");
         svc.motors[m].setSpeed(+kTestSpeed);
-        vTaskDelay(pdMS_TO_TICKS(kRunMs));
+        wait_with_encoder_poll(kRunMs);
         stop_all();
-        vTaskDelay(pdMS_TO_TICKS(kSettleMs));
+        wait_with_encoder_poll(kSettleMs);
 
         results[m].extend_ticks = ticks_total(m);
         results[m].extend_ok = (results[m].extend_ticks >= kMinTicks);
@@ -570,9 +576,9 @@ void run_hal_feedback_test(Services &svc) {
 
         svc.display->print("HAL test", (m == 0) ? "M0 RETRACT" : (m == 1) ? "M1 RETRACT" : "RETRACT");
         svc.motors[m].setSpeed(-kTestSpeed);
-        vTaskDelay(pdMS_TO_TICKS(kRunMs));
+        wait_with_encoder_poll(kRunMs);
         stop_all();
-        vTaskDelay(pdMS_TO_TICKS(kSettleMs));
+        wait_with_encoder_poll(kSettleMs);
 
         results[m].retract_ticks = ticks_total(m);
         results[m].retract_ok = (results[m].retract_ticks >= kMinTicks);
@@ -961,6 +967,82 @@ void run_set_speed_mode(Services &svc) {
         prev_ret = ret;
         vTaskDelay(pdMS_TO_TICKS(60));
     }
+}
+
+// Two-choice setting screen: RETRACT toggles the value, EXTEND saves and exits.
+// line1_off/line1_on are the 16-column texts for each value; an optional
+// warning replaces the key hint on line 2 while the value is on.
+static void run_toggle_setting(Services &svc,
+                               bool &value,
+                               const char *line1_off,
+                               const char *line1_on,
+                               const char *warning_on) {
+    if (!svc.cal_meta) {
+        svc.panicf("NO META");
+    }
+
+    bool v = value;
+    svc.display->set_refresh_rate(0.2f);
+
+    auto render = [&]() {
+        svc.display->print(v ? line1_on : line1_off,
+                           (v && warning_on) ? warning_on : "R=Change E=Save");
+    };
+    render();
+
+    while (svc.read_extend_pressed() || svc.read_retract_pressed()) {
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+
+    bool prev_ext = false;
+    bool prev_ret = false;
+    while (1) {
+        bool ext = svc.read_extend_pressed();
+        bool ret = svc.read_retract_pressed();
+
+        if (ret && !prev_ret) {
+            v = !v;
+            render();
+        }
+
+        if (ext && !prev_ext) {
+            value = v;
+            esp_err_t err = wallter::calibration::save_meta(*svc.cal_meta);
+            // Do not call display->refresh() on these screens: it redraws the
+            // current view buffer (the startup "Levelling..." text) over them.
+            svc.display->print((err == ESP_OK) ? "Saved" : "Save FAILED", "");
+            vTaskDelay(pdMS_TO_TICKS(800));
+            while (svc.read_extend_pressed() || svc.read_retract_pressed()) {
+                vTaskDelay(pdMS_TO_TICKS(30));
+            }
+            return;
+        }
+
+        prev_ext = ext;
+        prev_ret = ret;
+        vTaskDelay(pdMS_TO_TICKS(40));
+    }
+}
+
+void run_set_home_position_mode(Services &svc) {
+    if (!svc.cal_meta) svc.panicf("NO META");
+    run_toggle_setting(svc, svc.cal_meta->home_retracted, ">Level: Extend", ">Level: Retract", nullptr);
+}
+
+void run_set_home_on_startup_mode(Services &svc) {
+    if (!svc.cal_meta) svc.panicf("NO META");
+    run_toggle_setting(svc, svc.cal_meta->home_on_startup, ">Lvl@start: Off", ">Lvl@start: On", nullptr);
+}
+
+void run_set_boot_self_test_mode(Services &svc) {
+    if (!svc.cal_meta) svc.panicf("NO META");
+    run_toggle_setting(svc, svc.cal_meta->run_boot_self_test, ">Boot test: Off", ">Boot test: On", nullptr);
+}
+
+void run_set_motor_feedback_mode(Services &svc) {
+    if (!svc.cal_meta) svc.panicf("NO META");
+    // DANGER: with feedback off nothing keeps the motors level.
+    run_toggle_setting(svc, svc.cal_meta->ignore_motor_feedback, ">Motor fdbk: On", ">Motor fdbk:OFF", "DANGER!  E=Save");
 }
 
 } // namespace wallter::modes

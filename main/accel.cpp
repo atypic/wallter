@@ -8,6 +8,7 @@
 #include "freertos/task.h"
 
 #include <math.h>
+#include <atomic>
 
 namespace wallter::accel {
 
@@ -28,7 +29,8 @@ static float g_filtered_angle = 0.0f;
 static bool g_filter_seeded = false;
 static int16_t g_last_ay = 0;
 static int16_t g_last_az = 0;
-static float g_angle_offset = 0.0f;
+static std::atomic<float> g_angle_offset{0.0f};
+static AngleSample g_last_sample{};
 
 // Final EMA smoothing weight. Lower = heavier smoothing / more lag.
 static constexpr float kAlpha = 0.2f;
@@ -156,24 +158,26 @@ static float median_of(const float *src, int n) {
     return t[n / 2];
 }
 
-void update() {
-    if (!g_initialized) return;
+bool update() {
+    if (!g_initialized) return false;
 
     int16_t ax, ay, az;
-    if (!read_accel(ax, ay, az)) return;
+    if (!read_accel(ax, ay, az)) return false;
     g_last_ay = ay;
     g_last_az = az;
 
     // 1g gate: drop samples corrupted by linear acceleration / vibration.
     float mag = sqrtf((float)ax * ax + (float)ay * ay + (float)az * az);
     if (fabsf(mag - kLsbPerG) > kGateFrac * kLsbPerG) {
-        return;  // keep previous filtered value
+        return false;  // keep previous filtered value
     }
 
     // X is the axis of rotation → only Y and Z carry tilt information.
     // atan2(az, ay): at home (retracted) gravity is mostly in +Y, giving a small
     // angle. As the board extends, az grows and ay shrinks, increasing the angle.
-    float raw = atan2f((float)az, (float)ay) * (180.0f / (float)M_PI) + g_angle_offset;
+    float sensor_deg = atan2f((float)az, (float)ay) * (180.0f / (float)M_PI);
+    float raw = sensor_deg + g_angle_offset.load(std::memory_order_relaxed);
+    g_last_sample = {sensor_deg, raw};
 
     // Stage 1: median window rejects isolated spikes.
     g_med_win[g_med_idx] = raw;
@@ -184,7 +188,7 @@ void update() {
     if (!g_filter_seeded) {
         g_filtered_angle = med;
         g_filter_seeded = true;
-        return;
+        return true;
     }
 
     // Stage 2: EMA smoothing.
@@ -197,14 +201,19 @@ void update() {
         ESP_LOGI(TAG, "ay=%d az=%d med=%.2f filt=%.2f",
                  (int)ay, (int)az, (double)med, (double)g_filtered_angle);
     }
+    return true;
 }
 
 float read_angle_deg() {
     return g_filtered_angle;
 }
 
+AngleSample last_sample() {
+    return g_last_sample;
+}
+
 void set_angle_offset(float offset_deg) {
-    g_angle_offset = offset_deg;
+    g_angle_offset.store(offset_deg, std::memory_order_relaxed);
     ESP_LOGI(TAG, "Angle offset set to %.1f°", (double)offset_deg);
 }
 

@@ -7,12 +7,20 @@ namespace wallter::accel {
 // Must be called once before update() / read_angle_deg().
 esp_err_t init();
 
-// Update the filtered angle estimate. Call once per control loop iteration.
+// Update the filtered angle estimate and report whether a new sample was accepted.
 //
 // Pipeline: 1g-magnitude gate (reject vibration/impact) -> median window
 // (reject impulsive spikes) -> EMA smoothing. Combined with the sensor's
 // hardware oversampling (OSR3).
-void update();
+bool update();
+
+// Most recent accepted sample before filtering, with and without the user offset.
+// Use only after update() reports success.
+struct AngleSample {
+    float sensor_deg;
+    float calibrated_deg;
+};
+AngleSample last_sample();
 
 // Returns the last filtered angle in degrees (cached from the most recent update()).
 //

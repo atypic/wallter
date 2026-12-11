@@ -264,6 +264,13 @@ class WallterBleClient(private val context: Context) {
         val maxExtendSpeed: Int,
         val maxRetractSpeed: Int,
         val minSpeed: Int,
+        val runBootSelfTest: Boolean?,
+        /** false = home is fully extended (firmware default); null = firmware has no such setting. */
+        val homeRetracted: Boolean? = null,
+        /** DANGER: motors run without encoder synchronisation; null = firmware has no such setting. */
+        val ignoreMotorFeedback: Boolean? = null,
+        /** false = start stationary and home only on demand (firmware default); null = no such setting. */
+        val homeOnStartup: Boolean? = null,
     )
 
     suspend fun readSettings(): DeviceSettings? {
@@ -277,6 +284,10 @@ class WallterBleClient(private val context: Context) {
             maxExtendSpeed = if (bytes.size >= 5) bytes[3].toInt() and 0xFF else 0,
             maxRetractSpeed = if (bytes.size >= 5) bytes[4].toInt() and 0xFF else 0,
             minSpeed = if (bytes.size >= 6) bytes[5].toInt() and 0xFF else 0,
+            runBootSelfTest = bytes.getOrNull(6)?.let { it == 1.toByte() },
+            homeRetracted = bytes.getOrNull(7)?.let { it == 1.toByte() },
+            ignoreMotorFeedback = bytes.getOrNull(8)?.let { it == 1.toByte() },
+            homeOnStartup = bytes.getOrNull(9)?.let { it == 1.toByte() },
         )
     }
 
@@ -290,7 +301,13 @@ class WallterBleClient(private val context: Context) {
             s.maxRetractSpeed.toByte(),
             s.minSpeed.toByte(),
         )
-        writeCharacteristic(chr, payload)
+        // Optional trailing bytes in a fixed order; each is only valid after the one before it.
+        var full = payload
+        for (flag in listOf(s.runBootSelfTest, s.homeRetracted, s.ignoreMotorFeedback, s.homeOnStartup)) {
+            if (flag == null) break
+            full += if (flag) 1.toByte() else 0.toByte()
+        }
+        writeCharacteristic(chr, full)
     }
 
     suspend fun readVersion(): String? {

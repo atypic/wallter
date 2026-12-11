@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -26,9 +28,11 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
@@ -41,6 +45,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -49,6 +54,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.wallter.app.BuildConfig
 import com.wallter.app.MainViewModel
 import com.wallter.app.FirmwareAsset
+import com.wallter.app.ble.WallterBleClient.DeviceSettings
 
 @Composable
 fun WallterRoot(viewModel: MainViewModel = viewModel()) {
@@ -201,13 +207,18 @@ fun WallterApp(viewModel: MainViewModel) {
                 if (ui.isConnected) {
                     Spacer(modifier = Modifier.height(8.dp))
 
+                    LevelActuatorsSection(
+                        onStop = { viewModel.sendStop() },
+                        onLevel = { viewModel.sendLevelActuators() },
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
                     DeviceSettingsSection(
                         settings = ui.deviceSettings,
                         deviceName = ui.deviceName,
                         onRefresh = { viewModel.refreshDeviceSettings() },
-                        onSave = { min, max, offset, extSpd, retSpd, minSpd ->
-                        viewModel.saveDeviceSettings(min, max, offset, extSpd, retSpd, minSpd)
-                    },
+                        onSave = viewModel::saveDeviceSettings,
                         onSaveName = { viewModel.saveDeviceName(it) },
                     )
 
@@ -502,11 +513,48 @@ private fun MaintenanceSection(
 }
 
 @Composable
+private fun LevelActuatorsSection(
+    onStop: () -> Unit,
+    onLevel: () -> Unit,
+) {
+    var confirmLevel by remember { mutableStateOf(false) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Actuators", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Levelling drives every actuator to the end stop chosen under Levelling direction, then moves the wall to the minimum angle.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = onStop,
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+            ) { Text("Stop") }
+            OutlinedButton(onClick = { confirmLevel = true }) { Text("Level actuators") }
+        }
+    }
+
+    if (confirmLevel) {
+        AlertDialog(
+            onDismissRequest = { confirmLevel = false },
+            title = { Text("Level actuators?") },
+            text = { Text("The wall will travel all the way to its end stop and then to the minimum angle. Make sure nothing is in the way.") },
+            confirmButton = {
+                Button(onClick = { confirmLevel = false; onLevel() }) { Text("Level") }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { confirmLevel = false }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+@Composable
 private fun DeviceSettingsSection(
-    settings: com.wallter.app.ble.WallterBleClient.DeviceSettings?,
+    settings: DeviceSettings?,
     deviceName: String?,
     onRefresh: () -> Unit,
-    onSave: (minAngle: Int, maxAngle: Int, offsetTenths: Int, extendSpeed: Int, retractSpeed: Int, minSpeed: Int) -> Unit,
+    onSave: (DeviceSettings) -> Unit,
     onSaveName: (String) -> Unit,
 ) {
     var minAngle by remember(settings) { mutableStateOf(settings?.minAngleDeg?.toString() ?: "") }
@@ -517,6 +565,11 @@ private fun DeviceSettingsSection(
     var extendSpeed by remember(settings) { mutableStateOf(settings?.maxExtendSpeed?.toString() ?: "0") }
     var retractSpeed by remember(settings) { mutableStateOf(settings?.maxRetractSpeed?.toString() ?: "0") }
     var minSpeed by remember(settings) { mutableStateOf(settings?.minSpeed?.toString() ?: "0") }
+    var runBootSelfTest by remember(settings) { mutableStateOf(settings?.runBootSelfTest ?: false) }
+    var homeRetracted by remember(settings) { mutableStateOf(settings?.homeRetracted ?: false) }
+    var homeOnStartup by remember(settings) { mutableStateOf(settings?.homeOnStartup ?: false) }
+    var ignoreMotorFeedback by remember(settings) { mutableStateOf(settings?.ignoreMotorFeedback ?: false) }
+    var confirmIgnoreFeedback by remember { mutableStateOf(false) }
     var nameField by remember(deviceName) { mutableStateOf(deviceName ?: "") }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -570,6 +623,98 @@ private fun DeviceSettingsSection(
                 label = { Text("Min speed") },
                 modifier = Modifier.fillMaxWidth(),
             )
+            if (settings.runBootSelfTest != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().toggleable(
+                        value = runBootSelfTest,
+                        role = Role.Switch,
+                        onValueChange = { runBootSelfTest = it },
+                    ),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column {
+                        Text("Run self-test on boot")
+                        Text("Applies on next boot after saving", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(checked = runBootSelfTest, onCheckedChange = null)
+                }
+            }
+            if (settings.homeOnStartup != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().toggleable(
+                        value = homeOnStartup,
+                        role = Role.Switch,
+                        onValueChange = { homeOnStartup = it },
+                    ),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Level actuators on startup")
+                        Text("Off: the wall starts where it is, without moving, and levels its actuators only when asked. Applies on next boot after saving.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(checked = homeOnStartup, onCheckedChange = null)
+                }
+            }
+            if (settings.homeRetracted != null) {
+                Column {
+                    Text("Levelling direction")
+                    Text("The end of travel the actuators are driven to when levelling. Applies from the next levelling.", style = MaterialTheme.typography.bodySmall)
+                    listOf(false to "Fully extended (default)", true to "Fully retracted").forEach { (value, label) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().selectable(
+                                selected = homeRetracted == value,
+                                role = Role.RadioButton,
+                                onClick = { homeRetracted = value },
+                            ),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = homeRetracted == value, onClick = null)
+                            Text(label, modifier = Modifier.padding(start = 8.dp))
+                        }
+                    }
+                }
+            }
+            if (settings.ignoreMotorFeedback != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().toggleable(
+                        value = ignoreMotorFeedback,
+                        role = Role.Switch,
+                        // Turning it on needs confirmation; turning it off does not.
+                        onValueChange = { if (it) confirmIgnoreFeedback = true else ignoreMotorFeedback = false },
+                    ),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("DANGER: Ignore motor feedback", color = MaterialTheme.colorScheme.error)
+                        Text(
+                            "Motors run without encoder synchronisation. Only the angle measurement is used, so the motors can drift apart and twist the wall.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Switch(checked = ignoreMotorFeedback, onCheckedChange = null)
+                }
+            }
+            if (confirmIgnoreFeedback) {
+                AlertDialog(
+                    onDismissRequest = { confirmIgnoreFeedback = false },
+                    title = { Text("DANGER: Ignore motor feedback?") },
+                    text = {
+                        Text("The motors will no longer be kept level with each other. If one runs faster, the wall can twist and be damaged. Only use this when the encoders are faulty and you can watch the wall move.")
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = { ignoreMotorFeedback = true; confirmIgnoreFeedback = false },
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        ) { Text("Ignore feedback") }
+                    },
+                    dismissButton = {
+                        OutlinedButton(onClick = { confirmIgnoreFeedback = false }) { Text("Cancel") }
+                    },
+                )
+            }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
@@ -580,7 +725,18 @@ private fun DeviceSettingsSection(
                         val ext = extendSpeed.toIntOrNull() ?: return@Button
                         val ret = retractSpeed.toIntOrNull() ?: return@Button
                         val msp = minSpeed.toIntOrNull() ?: return@Button
-                        onSave(min, max, (ofs * 10f).toInt(), ext, ret, msp)
+                        onSave(settings.copy(
+                            minAngleDeg = min,
+                            maxAngleDeg = max,
+                            angleOffsetTenths = (ofs * 10f).toInt(),
+                            maxExtendSpeed = ext,
+                            maxRetractSpeed = ret,
+                            minSpeed = msp,
+                            runBootSelfTest = settings.runBootSelfTest?.let { runBootSelfTest },
+                            homeRetracted = settings.homeRetracted?.let { homeRetracted },
+                            ignoreMotorFeedback = settings.ignoreMotorFeedback?.let { ignoreMotorFeedback },
+                            homeOnStartup = settings.homeOnStartup?.let { homeOnStartup },
+                        ))
                         if (nameField.isNotBlank() && nameField != deviceName) {
                             onSaveName(nameField)
                         }
